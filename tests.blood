@@ -1,0 +1,474 @@
+namespace bloodstack_workflow
+
+fn saga_def() -> Definition {
+    definition("order", [
+        activity_step("reserve", "release", 3),
+        activity_step("charge", "refund", 2),
+        activity_step("ship", "", 3),
+    ])
+}
+
+fn ok_handler(call: ActivityCall) -> Result<str, str> {
+    .Ok("done:${call.step}")
+}
+
+fn flaky_handler(call: ActivityCall) -> Result<str, str> {
+    if call.attempt < 3 { .Err("boom ${call.attempt}") } else { .Ok("ok") }
+}
+
+fn ship_fails_handler(call: ActivityCall) -> Result<str, str> {
+    if call.step == "ship" { .Err("no courier") } else { .Ok("done:${call.step}") }
+}
+
+fn comp_retry_handler(call: ActivityCall) -> Result<str, str> {
+    if call.step == "ship" { .Err("lost") }
+    else if call.compensating && call.attempt < 2 { .Err("refund gateway down") }
+    else { .Ok("done:${call.step}") }
+}
+
+fn comp_fails_handler(call: ActivityCall) -> Result<str, str> {
+    if call.step == "ship" { .Err("lost") }
+    else if call.compensating { .Err("refund impossible") }
+    else { .Ok("charged") }
+}
+
+test "happy path runs steps in order and chains outputs" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let id = e.start(saga_def(), "sku-7", 0)?
+        assert id == 1
+        let status = e.advance(id, 0, { call =>
+            if call.step == "reserve" {
+                if call.input == "sku-7" { .Ok("reserved") } else { .Err("bad input") }
+            } else if call.step == "charge" {
+                if call.input == "reserved" { .Ok("charged") } else { .Err("not chained") }
+            } else { .Ok("shipped") }
+        })?
+        assert status is .Completed
+        let x = e.execution(id) ?? e.execs[0].clone()
+        assert x.output == "shipped"
+        assert (x.step_output("reserve") ?? "") == "reserved"
+        assert x.step_output("nope") is .None
+        assert x.attempts_of("charge") == 1
+        assert x.is_terminal()
+        assert e.active_count() == 0
+        // Advancing a terminal execution is a no-op.
+        let events = e.event_count()
+        assert e.advance(id, 0, { call => ok_handler(call) })? is .Completed
+        assert e.event_count() == events
+    }
+}
+
+test "invalid definitions are refused" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        assert e.start(definition("empty", Vec.new<StepDef>()), "x", 0)? == 0
+        assert e.start(definition("", [activity_step("a", "", 1)]), "x", 0)? == 0
+        assert e.start(definition("dup", [
+            activity_step("a", "", 1),
+            activity_step("a", "", 1),
+        ]), "x", 0)? == 0
+        assert e.start(definition("sig", [signal_step("wait", "")]), "x", 0)? == 0
+        assert e.event_count() == 0
+        assert e.active_count() == 0
+    }
+}
+
+test "failed activity retries after exponential backoff" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("w.wal", 100, 10000)?
+        let id = e.start(definition("flaky", [activity_step("call_api", "", 5)]), "x", 0)?
+        assert e.advance(id, 0, { call => flaky_handler(call) })? is .WaitingRetry
+        let x = e.execution(id) ?? e.execs[0].clone()
+        assert x.next_wake_ms() == 100
+        // Not due yet: no new attempt, no new events.
+        let events = e.event_count()
+        assert e.advance(id, 99, { call => flaky_handler(call) })? is .WaitingRetry
+        assert e.event_count() == events
+        assert e.advance(id, 100, { call => flaky_handler(call) })? is .WaitingRetry
+        let x2 = e.execution(id) ?? e.execs[0].clone()
+        assert x2.next_wake_ms() == 300
+        assert x2.attempts_of("call_api") == 2
+        assert e.advance(id, 300, { call => flaky_handler(call) })? is .Completed
+    }
+}
+
+test "backoff doubles and caps" {
+    assert backoff_ms(100, 10000, 1) == 100
+    assert backoff_ms(100, 10000, 2) == 200
+    assert backoff_ms(100, 10000, 3) == 400
+    assert backoff_ms(100, 250, 5) == 250
+    assert backoff_ms(100, 250, 60) == 250
+}
+
+test "exhausted step compensates completed steps in reverse order" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("w.wal", 10, 100)?
+        let id = e.start(saga_def(), "sku-7", 0)?
+        assert e.advance(id, 0, { call => ship_fails_handler(call) })? is .WaitingRetry
+        assert e.advance(id, 10, { call => ship_fails_handler(call) })? is .WaitingRetry
+        // Third ship attempt exhausts the budget; refund then release run.
+        assert e.advance(id, 30, { call => ship_fails_handler(call) })? is .Compensated
+        let x = e.execution(id) ?? e.execs[0].clone()
+        assert x.error == "no courier"
+        let undone = x.compensated_steps()
+        assert undone.len() == 2
+        assert undone[0] == "charge"
+        assert undone[1] == "reserve"
+        assert x.attempts_of("ship") == 3
+    }
+}
+
+test "failure with nothing to compensate ends Failed" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("w.wal", 10, 100)?
+        let id = e.start(definition("one", [activity_step("only", "", 1)]), "x", 0)?
+        assert e.advance(id, 0, { _call => .Err("nope") })? is .Failed
+        let x = e.execution(id) ?? e.execs[0].clone()
+        assert x.error == "nope"
+        assert x.compensated_steps().is_empty()
+    }
+}
+
+test "compensation retries, then succeeds" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("w.wal", 100, 1000)?
+        let id = e.start(definition("saga", [
+            activity_step("charge", "refund", 3),
+            activity_step("ship", "", 1),
+        ]), "x", 0)?
+        // Ship fails permanently, first refund attempt fails, retry is due
+        // after 100ms backoff.
+        assert e.advance(id, 0, { call => comp_retry_handler(call) })? is .Compensating
+        let x = e.execution(id) ?? e.execs[0].clone()
+        assert x.next_wake_ms() == 100
+        assert e.advance(id, 99, { call => comp_retry_handler(call) })? is .Compensating
+        assert e.advance(id, 100, { call => comp_retry_handler(call) })? is .Compensated
+        let done = e.execution(id) ?? e.execs[0].clone()
+        assert done.compensated_steps()[0] == "charge"
+    }
+}
+
+test "compensation exhausting its budget ends Failed" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("w.wal", 10, 100)?
+        let id = e.start(definition("saga", [
+            activity_step("charge", "refund", 2),
+            activity_step("ship", "", 1),
+        ]), "x", 0)?
+        assert e.advance(id, 0, { call => comp_fails_handler(call) })? is .Compensating
+        assert e.advance(id, 10, { call => comp_fails_handler(call) })? is .Failed
+        let x = e.execution(id) ?? e.execs[0].clone()
+        assert x.error == "refund impossible"
+        assert x.compensated_steps().is_empty()
+    }
+}
+
+test "timer blocks until due and survives reopen without extending" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let id = e.start(definition("waiter", [
+            activity_step("begin", "", 1),
+            timer_step("cooling_off", 5000),
+            activity_step("finish", "", 1),
+        ]), "x", 1000)?
+        assert e.advance(id, 1000, { call => ok_handler(call) })? is .WaitingTimer
+        let x = e.execution(id) ?? e.execs[0].clone()
+        assert x.current_step() == "cooling_off"
+        assert x.next_wake_ms() == 6000
+        assert e.advance(id, 5999, { call => ok_handler(call) })? is .WaitingTimer
+        // Reopen (restart): the fire time comes from the log, unchanged.
+        let reopened = Engine.open("w.wal")?
+        let y = reopened.execution(id) ?? reopened.execs[0].clone()
+        assert y.next_wake_ms() == 6000
+        assert reopened.advance(id, 5999, { call => ok_handler(call) })? is .WaitingTimer
+        assert reopened.advance(id, 6000, { call =>
+            if call.step == "finish" { .Ok("finished") } else { .Err("re-ran ${call.step}") }
+        })? is .Completed
+        let done = reopened.execution(id) ?? reopened.execs[0].clone()
+        assert done.output == "finished"
+    }
+}
+
+test "signals buffer early, consume in order, ignore other names" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let id = e.start(definition("approvals", [
+            signal_step("first_approval", "approve"),
+            signal_step("second_approval", "approve"),
+            activity_step("publish", "", 1),
+        ]), "draft", 0)?
+        // Delivered before the steps are reached; buffered durably.
+        assert e.signal(id, "approve", "alice")?
+        assert e.signal(id, "reject", "mallory")?
+        let x = e.execution(id) ?? e.execs[0].clone()
+        assert x.pending_signals("approve") == 1
+        assert e.advance(id, 0, { call => ok_handler(call) })? is .WaitingSignal
+        let y = e.execution(id) ?? e.execs[0].clone()
+        assert (y.step_output("first_approval") ?? "") == "alice"
+        assert y.current_step() == "second_approval"
+        // The unrelated "reject" signal does not unblock it.
+        assert e.signal(id, "approve", "bob")?
+        assert e.advance(id, 0, { call =>
+            if call.input == "bob" { .Ok("published") } else { .Err("wrong payload") }
+        })? is .Completed
+        let done = e.execution(id) ?? e.execs[0].clone()
+        assert (done.step_output("second_approval") ?? "") == "bob"
+        assert done.pending_signals("reject") == 1
+        // Terminal executions refuse signals.
+        assert !e.signal(id, "approve", "carol")?
+        assert !e.signal(9999, "approve", "carol")?
+    }
+}
+
+test "cancel compensates completed steps and ends Cancelled" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let id = e.start(definition("order", [
+            activity_step("reserve", "release", 3),
+            signal_step("await_payment", "paid"),
+            activity_step("ship", "", 1),
+        ]), "sku-7", 0)?
+        assert e.advance(id, 0, { call => ok_handler(call) })? is .WaitingSignal
+        assert e.cancel(id)?
+        assert !e.cancel(id)?
+        assert e.advance(id, 0, { call =>
+            if call.compensating && call.step == "release" && call.original_step == "reserve" {
+                .Ok("released")
+            } else { .Err("unexpected ${call.step}") }
+        })? is .Cancelled
+        let x = e.execution(id) ?? e.execs[0].clone()
+        assert x.compensated_steps()[0] == "reserve"
+        assert !e.cancel(id)?
+        assert !e.cancel(9999)?
+        assert e.advance(9999, 0, { call => ok_handler(call) })? is .Unknown
+    }
+}
+
+test "crash replay: reopening between steps never re-runs completed steps" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("w.wal", 100, 1000)?
+        let id = e.start(definition("order", [
+            activity_step("reserve", "release", 3),
+            signal_step("await_payment", "paid"),
+            activity_step("ship", "", 3),
+        ]), "sku-7", 0)?
+        assert e.advance(id, 0, { call =>
+            if call.step == "reserve" && call.attempt == 1 { .Ok("reserved") }
+            else { .Err("unexpected ${call.step} attempt ${call.attempt}") }
+        })? is .WaitingSignal
+        // Crash + restart while waiting for the signal.
+        let e2 = Engine.open_with("w.wal", 100, 1000)?
+        let x = e2.execution(id) ?? e2.execs[0].clone()
+        assert x.current_step() == "await_payment"
+        assert (x.step_output("reserve") ?? "") == "reserved"
+        assert e2.signal(id, "paid", "txn-1")?
+        // Crash + restart after the signal landed but before advancing.
+        let e3 = Engine.open_with("w.wal", 100, 1000)?
+        assert e3.advance(id, 0, { call =>
+            if call.step == "ship" && call.input == "txn-1" { .Ok("shipped") }
+            else { .Err("re-ran ${call.step}") }
+        })? is .Completed
+        let done = e3.execution(id) ?? e3.execs[0].clone()
+        assert done.attempts_of("reserve") == 1
+        assert done.output == "shipped"
+    }
+}
+
+test "crash mid-activity re-dispatches same attempt and idempotency key" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let id = e.start(definition("pay", [
+            activity_step("charge", "refund", 3),
+            activity_step("receipt", "", 1),
+        ]), "order-1", 0)?
+        // Simulate a crash inside the charge handler: the attempt-started
+        // event reached the log, no outcome ever did.
+        let log = std.sys.Fs.read_text("w.wal")?
+        std.sys.write_text("w.wal", "${log}${record(["A", "${id}", "0", "1"])}")?
+        let recovered = Engine.open("w.wal")?
+        let x = recovered.execution(id) ?? recovered.execs[0].clone()
+        assert x.attempts_of("charge") == 1
+        assert x.status_at(0) is .Running
+        // The re-dispatch carries attempt 1 and the same idempotency key,
+        // so the handler can dedupe a charge that may already have landed.
+        assert recovered.advance(id, 0, { call =>
+            if call.step == "charge" {
+                if call.attempt == 1 && call.idempotency_key == "${id}:charge:1" {
+                    .Ok("charged")
+                } else { .Err("wrong attempt/key: ${call.attempt} ${call.idempotency_key}") }
+            } else { .Ok("sent") }
+        })? is .Completed
+        let done = recovered.execution(id) ?? recovered.execs[0].clone()
+        assert done.attempts_of("charge") == 1
+        let kinds = Vec.new<str>()
+        for ev in recovered.history_of(id) { kinds.push(ev.kind.clone()) }
+        assert std.text.join(kinds, ",") == "started,attempt_started,attempt_restarted,step_completed,attempt_started,step_completed,completed"
+    }
+}
+
+test "crash mid-compensation re-dispatches same compensation attempt" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("w.wal", 10, 100)?
+        let id = e.start(definition("saga", [
+            activity_step("charge", "refund", 3),
+            activity_step("ship", "", 1),
+        ]), "x", 0)?
+        // Ship fails permanently and the first refund attempt fails too,
+        // leaving the execution compensating with a retry due at t=10.
+        assert e.advance(id, 0, { call =>
+            if call.step == "ship" { .Err("lost") }
+            else if call.compensating { .Err("gateway down") }
+            else { .Ok("charged") }
+        })? is .Compensating
+        let log = std.sys.Fs.read_text("w.wal")?
+        // A second compensation attempt started and crashed mid-handler.
+        std.sys.write_text("w.wal", "${log}${record(["Q", "${id}", "0", "2"])}")?
+        let recovered = Engine.open_with("w.wal", 10, 100)?
+        assert recovered.advance(id, 10, { call =>
+            if call.compensating && call.step == "refund" && call.attempt == 2
+                && call.idempotency_key == "${id}:charge:compensate:2" {
+                .Ok("refunded")
+            } else { .Err("unexpected ${call.step} attempt ${call.attempt}") }
+        })? is .Compensated
+    }
+}
+
+test "crash after final step completion still completes on recovery" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let id = e.start(definition("one", [activity_step("only", "", 1)]), "x", 0)?
+        // Crash after the step-completed event, before the completed event.
+        let log = std.sys.Fs.read_text("w.wal")?
+        let crafted = "${log}${record(["A", "${id}", "0", "1"])}${record(["C", "${id}", "0", "done"])}"
+        std.sys.write_text("w.wal", crafted)?
+        let recovered = Engine.open("w.wal")?
+        // No handler call is needed: the execution just settles.
+        assert recovered.advance(id, 0, { _call => .Err("must not run") })? is .Completed
+        let x = recovered.execution(id) ?? recovered.execs[0].clone()
+        assert x.output == "done"
+    }
+}
+
+test "torn final record is dropped and later appends stay readable" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let id = e.start(saga_def(), "sku-7", 0)?
+        assert e.signal(id, "paid", "txn-1")?
+        // Crash mid-append: partial, unchecksummed record at the tail.
+        let log = std.sys.Fs.read_text("w.wal")?
+        std.sys.write_text("w.wal", "${log}G\t${id}\tpaid\tpartial")?
+        let recovered = Engine.open("w.wal")?
+        let x = recovered.execution(id) ?? recovered.execs[0].clone()
+        assert x.pending_signals("paid") == 1
+        assert recovered.signal(id, "paid", "txn-2")?
+        let again = Engine.open("w.wal")?
+        let y = again.execution(id) ?? again.execs[0].clone()
+        assert y.pending_signals("paid") == 2
+    }
+}
+
+test "corrupt record stops replay at that point" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let id = e.start(saga_def(), "sku-7", 0)?
+        let log = std.sys.Fs.read_text("w.wal")?
+        std.sys.write_text("w.wal", "${log}G\t${id}\tpaid\ttxn\t#1\n")?
+        let recovered = Engine.open("w.wal")?
+        let x = recovered.execution(id) ?? recovered.execs[0].clone()
+        assert x.pending_signals("paid") == 0
+        assert recovered.event_count() == 1
+    }
+}
+
+test "history is identical before and after replay" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("w.wal", 10, 100)?
+        let id = e.start(saga_def(), "sku-7", 0)?
+        assert e.advance(id, 0, { call => ship_fails_handler(call) })? is .WaitingRetry
+        assert e.advance(id, 10, { call => ship_fails_handler(call) })? is .WaitingRetry
+        assert e.advance(id, 30, { call => ship_fails_handler(call) })? is .Compensated
+        let before = Vec.new<str>()
+        for ev in e.history_of(id) { before.push("${ev.seq}:${ev.kind}:${ev.detail}") }
+        let reopened = Engine.open_with("w.wal", 10, 100)?
+        let after = Vec.new<str>()
+        for ev in reopened.history_of(id) { after.push("${ev.seq}:${ev.kind}:${ev.detail}") }
+        assert std.text.join(before, "|") == std.text.join(after, "|")
+        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        assert x.status_at(30) is .Compensated
+        assert x.compensated_steps().len() == 2
+    }
+}
+
+test "keyed start deduplicates across restarts and ids are not reused" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let a = e.start_keyed("order-42", saga_def(), "sku-7", 0)?
+        let again = e.start_keyed("order-42", saga_def(), "sku-7", 0)?
+        assert a == again
+        assert e.executions().len() == 1
+        let reopened = Engine.open("w.wal")?
+        assert reopened.start_keyed("order-42", saga_def(), "sku-7", 0)? == a
+        assert reopened.executions().len() == 1
+        let b = reopened.start(saga_def(), "sku-8", 0)?
+        assert b > a
+        // Unkeyed starts never deduplicate.
+        let c = reopened.start(saga_def(), "sku-8", 0)?
+        assert c > b
+    }
+}
+
+test "escaping round-trips through the log" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let weird = "tab\there\nnewline 100% ünïcode ✓"
+        let id = e.start(definition("weird", [
+            signal_step("wait", "go"),
+            activity_step("echo", "", 1),
+        ]), weird, 0)?
+        assert e.signal(id, "go", weird)?
+        let reopened = Engine.open("w.wal")?
+        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        assert x.input == weird
+        assert reopened.advance(id, 0, { call =>
+            if call.input == "tab\there\nnewline 100% ünïcode ✓" { .Ok(call.input.clone()) }
+            else { .Err("mangled") }
+        })? is .Completed
+        let again = Engine.open("w.wal")?
+        let y = again.execution(id) ?? again.execs[0].clone()
+        assert y.output == weird
+    }
+}
+
+test "tick advances all executions and summarizes" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        let fast = e.start(definition("fast", [activity_step("go", "", 1)]), "a", 0)?
+        let slow = e.start(definition("slow", [
+            timer_step("wait", 60000),
+            activity_step("go", "", 1),
+        ]), "b", 0)?
+        let stats = e.tick(0, { call => ok_handler(call) })?
+        assert stats.advanced == 2
+        assert stats.completed == 1
+        assert stats.blocked == 1
+        assert e.active_count() == 1
+        let stats2 = e.tick(60000, { call => ok_handler(call) })?
+        assert stats2.advanced == 1
+        assert stats2.completed == 1
+        assert e.active_count() == 0
+        let x = e.execution(fast) ?? e.execs[0].clone()
+        assert x.status_at(60000) is .Completed
+        let y = e.execution(slow) ?? e.execs[0].clone()
+        assert y.status_at(60000) is .Completed
+    }
+}
+
+test "volatile in-memory engine needs no file" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("")?
+        let id = e.start(saga_def(), "sku-7", 0)?
+        assert e.advance(id, 0, { call => ok_handler(call) })? is .Completed
+        assert e.event_count() > 0
+    }
+}

@@ -1,0 +1,952 @@
+namespace bloodstack_workflow
+
+// bloodstack-workflow: a durable workflow engine in pure Blood Lang.
+//
+// A workflow is an ordered list of steps: activities (run through a caller
+// supplied handler), timers (wait a duration), and signal waits (wait for a
+// named external message). Every state change is an event appended to a
+// checksummed write-ahead log *before* it is applied in memory, and opening
+// an engine replays the log through the exact same `apply` path used live,
+// so recovered state is by construction the state the log describes. A torn
+// final record (a crash mid-write) fails its checksum on replay and is
+// dropped with anything after it.
+//
+// Durability semantics:
+//   * A completed step is never re-run after a crash: its completion event
+//     is in the log before the next step starts.
+//   * An activity attempt that started but never recorded an outcome (a
+//     crash inside the handler) is re-dispatched after recovery with the
+//     *same* attempt number and idempotency key, so handlers can dedupe a
+//     side effect that may already have happened. Delivery is at-least-once.
+//   * Failed activities retry with exponential backoff up to their attempt
+//     budget. Exhausting it starts saga compensation: the compensations of
+//     already-completed steps run in reverse order, each with its own retry
+//     budget. Cancelling an execution compensates the same way.
+//
+// Time is explicit: callers pass `now_ms` (milliseconds, any epoch) to
+// start/advance/signal/cancel/tick, which keeps timers, retry backoff and
+// tests deterministic without a clock dependency. Nothing runs in the
+// background; `advance` (or `tick` for all executions) drives progress and
+// stops as soon as the execution blocks on a timer, a signal, or a retry
+// that is not yet due.
+
+// ---------- definitions ----------
+
+@derive(Copy)
+pub enum StepKind {
+    Activity
+    Timer
+    Signal
+}
+
+pub struct StepDef {
+    pub name: str
+    pub kind: StepKind
+    // Compensation activity name for a completed activity step; "" for none.
+    pub compensate: str
+    // Total attempts allowed, including the first. 0 is treated as 1.
+    pub max_attempts: u64
+    // Timer steps only: wait duration in milliseconds.
+    pub timer_ms: u64
+    // Signal steps only: the signal name to wait for.
+    pub signal: str
+}
+
+// An activity step. `compensate` names the saga compensation activity to run
+// if a later step fails permanently ("" for no compensation).
+pub fn activity_step(name: str, compensate: str, max_attempts: u64) -> StepDef {
+    StepDef {
+        name: name.clone(),
+        kind: .Activity,
+        compensate: compensate.clone(),
+        max_attempts: if max_attempts == 0 { 1 } else { max_attempts },
+        timer_ms: 0,
+        signal: "",
+    }
+}
+
+// A timer step: blocks until `duration_ms` after the step is first reached.
+pub fn timer_step(name: str, duration_ms: u64) -> StepDef {
+    StepDef {
+        name: name.clone(),
+        kind: .Timer,
+        compensate: "",
+        max_attempts: 1,
+        timer_ms: duration_ms,
+        signal: "",
+    }
+}
+
+// A signal step: blocks until a signal named `signal` is delivered. Signals
+// delivered early are buffered and consumed in arrival order.
+pub fn signal_step(name: str, signal: str) -> StepDef {
+    StepDef {
+        name: name.clone(),
+        kind: .Signal,
+        compensate: "",
+        max_attempts: 1,
+        timer_ms: 0,
+        signal: signal.clone(),
+    }
+}
+
+pub struct Definition {
+    pub name: str
+    pub steps: Vec<StepDef>
+}
+
+pub fn definition(name: str, steps: Vec<StepDef>) -> Definition {
+    Definition { name: name.clone(), steps: steps.clone() }
+}
+
+// A definition is valid when it has at least one step, every step name is
+// non-empty and unique, and every signal step names a signal.
+pub fn Definition.is_valid(d: Definition) -> bool {
+    if d.name.is_empty() || d.steps.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= d.steps.len() { break }
+        let s = d.steps[i]
+        if s.name.is_empty() { return false }
+        if s.kind is .Signal && s.signal.is_empty() { return false }
+        let j: u64 = i + 1
+        loop {
+            if j >= d.steps.len() { break }
+            if d.steps[j].name == s.name { return false }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+// ---------- public state ----------
+
+@derive(Copy)
+pub enum Status {
+    Running
+    WaitingTimer
+    WaitingSignal
+    WaitingRetry
+    Compensating
+    Completed
+    Failed
+    Compensated
+    Cancelled
+    Unknown
+}
+
+// One handler invocation: an activity attempt, or a compensation attempt
+// when `compensating` is true (then `step` is the compensation name,
+// `original_step` the step being undone, and `step_output` its output).
+// `input` is the previous step's output, or the workflow input for the
+// first step. `idempotency_key` is stable across a crash re-dispatch of
+// the same attempt.
+pub struct ActivityCall {
+    pub execution_id: u64
+    pub step: str
+    pub original_step: str
+    pub input: str
+    pub step_output: str
+    pub attempt: u64
+    pub compensating: bool
+    pub idempotency_key: str
+}
+
+// One entry of the event history, rebuilt identically by replay.
+pub struct Event {
+    pub seq: u64
+    pub execution_id: u64
+    pub kind: str
+    pub detail: str
+}
+
+@derive(Copy)
+pub struct TickStats {
+    pub advanced: u64
+    pub completed: u64
+    pub failed: u64
+    pub compensated: u64
+    pub cancelled: u64
+    pub blocked: u64
+}
+
+struct SignalMsg {
+    name: str
+    payload: str
+    consumed: bool
+}
+
+// Execution state codes (the Status enum is derived from these plus the
+// current step and wake times).
+const ST_RUNNING: u64 = 0
+const ST_COMPENSATING: u64 = 1
+const ST_COMPLETED: u64 = 2
+const ST_FAILED: u64 = 3
+const ST_COMPENSATED: u64 = 4
+const ST_CANCELLED: u64 = 5
+
+pub struct Execution {
+    pub id: u64
+    pub definition: str
+    pub input: str
+    // Output of the most recently completed step ("" before any).
+    pub output: str
+    // Terminal failure / compensation error, "" otherwise.
+    pub error: str
+    key: str
+    steps: Vec<StepDef>
+    current: u64
+    state: u64
+    cancelled: bool
+    attempts: Vec<u64>
+    comp_attempts: Vec<u64>
+    outputs: Vec<str>
+    compensated: Vec<bool>
+    comp_order: Vec<str>
+    comp_cursor: u64
+    in_flight: bool
+    comp_in_flight: bool
+    retry_at_ms: u64
+    timer_fire_at_ms: u64
+    signals: Vec<SignalMsg>
+}
+
+pub fn Execution.is_terminal(e: Execution) -> bool {
+    e.state >= ST_COMPLETED
+}
+
+pub fn Execution.status_at(e: Execution, now_ms: u64) -> Status {
+    if e.state == ST_COMPLETED { return .Completed }
+    if e.state == ST_FAILED { return .Failed }
+    if e.state == ST_COMPENSATED { return .Compensated }
+    if e.state == ST_CANCELLED { return .Cancelled }
+    if e.state == ST_COMPENSATING { return .Compensating }
+    if e.retry_at_ms > now_ms { return .WaitingRetry }
+    if e.current < e.steps.len() {
+        let step = e.steps[e.current]
+        if step.kind is .Timer && e.timer_fire_at_ms > 0 { return .WaitingTimer }
+        if step.kind is .Signal { return .WaitingSignal }
+    }
+    .Running
+}
+
+// Name of the step the execution is on, "" once past the last step.
+pub fn Execution.current_step(e: Execution) -> str {
+    if e.current >= e.steps.len() { return "" }
+    e.steps[e.current].name.clone()
+}
+
+pub fn Execution.step_output(e: Execution, step: str) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i >= e.steps.len() { break }
+        if e.steps[i].name == step && i < e.current {
+            return .Some(e.outputs[i].clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn Execution.attempts_of(e: Execution, step: str) -> u64 {
+    let i: u64 = 0
+    loop {
+        if i >= e.steps.len() { break }
+        if e.steps[i].name == step { return e.attempts[i] }
+        i = i + 1
+    }
+    0
+}
+
+// Names of steps whose compensation completed, in the order they ran
+// (reverse completion order).
+pub fn Execution.compensated_steps(e: Execution) -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in e.comp_order { out.push(name.clone()) }
+    out
+}
+
+pub fn Execution.pending_signals(e: Execution, signal: str) -> u64 {
+    let n: u64 = 0
+    for s in e.signals {
+        if s.name == signal && !s.consumed { n = n + 1 }
+    }
+    n
+}
+
+// Earliest time at which `advance` could make progress again (a due retry
+// or timer), or 0 when progress needs a signal, a handler, or is terminal.
+pub fn Execution.next_wake_ms(e: Execution) -> u64 {
+    if e.is_terminal() { return 0 }
+    if e.retry_at_ms > 0 { return e.retry_at_ms }
+    if e.state == ST_RUNNING && e.current < e.steps.len() {
+        if e.steps[e.current].kind is .Timer { return e.timer_fire_at_ms }
+    }
+    0
+}
+
+pub struct Engine {
+    path: str
+    log: str
+    execs: Vec<Execution>
+    history: Vec<Event>
+    next_id: u64
+    base_backoff_ms: u64
+    max_backoff_ms: u64
+}
+
+// Exponential backoff for the given attempt (1-based):
+// base, 2*base, 4*base, ... capped at max_ms.
+pub fn backoff_ms(base_ms: u64, max_ms: u64, attempt: u64) -> u64 {
+    let delay = base_ms
+    let i: u64 = 1
+    loop {
+        if i >= attempt || delay >= max_ms { break }
+        delay = delay * 2
+        i = i + 1
+    }
+    if delay > max_ms { max_ms } else { delay }
+}
+
+// ---------- log encoding ----------
+
+fn escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 37 { buf.push_str("%25") }
+        else if b == 9 { buf.push_str("%09") }
+        else if b == 10 { buf.push_str("%0A") }
+        else if b == 13 { buf.push_str("%0D") }
+        else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn unescape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == 37 && i + 2 < s.len() {
+            let code = s[i + 1..i + 3]
+            if code == "25" { buf.push_byte(37); i = i + 3; continue }
+            if code == "09" { buf.push_byte(9); i = i + 3; continue }
+            if code == "0A" { buf.push_byte(10); i = i + 3; continue }
+            if code == "0D" { buf.push_byte(13); i = i + 3; continue }
+        }
+        buf.push_byte(s.byte(i))
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn checksum(s: str) -> u64 {
+    let h: u64 = 5381
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        h = (h * 33 + s.byte(i).to_u64()) % 1000000007
+        i = i + 1
+    }
+    h
+}
+
+fn record(fields: Vec<str>) -> str {
+    let body = std.text.join(fields, "\t")
+    "${body}\t#${checksum(body)}\n"
+}
+
+// Returns the record fields, or None when the line is torn/corrupt.
+fn parse_record(line: str) -> Option<Vec<str>> {
+    let parts = line.split("\t")
+    if parts.len() < 2 { return .None }
+    let tag = parts[parts.len() - 1]
+    if !tag.starts_with("#") { return .None }
+    let want = std.num.parse_u64(tag[1..tag.len()]) ?? 18446744073709551615
+    let fields = parts.slice(0, parts.len() - 1)
+    if checksum(std.text.join(fields, "\t")) != want { return .None }
+    .Some(fields)
+}
+
+fn num(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+fn kind_code(kind: StepKind) -> u64 {
+    if kind is .Timer { return 1 }
+    if kind is .Signal { return 2 }
+    0
+}
+
+fn kind_of(code: u64) -> StepKind {
+    if code == 1 { return .Timer }
+    if code == 2 { return .Signal }
+    .Activity
+}
+
+// ---------- engine lifecycle ----------
+
+// Open (or create) the engine stored in the event-log file at `path`,
+// replaying the log to rebuild every execution. An empty path gives a
+// volatile in-memory engine. Default retry backoff: 1s base, capped 60s.
+pub fn Engine.open(path: str) -> Engine needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Engine.open_with(path, 1000, 60000)?
+}
+
+pub fn Engine.open_with(path: str, base_backoff_ms: u64, max_backoff_ms: u64) -> Engine needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let e = Engine {
+        path: path.clone(),
+        log: "",
+        execs: Vec.new<Execution>(),
+        history: Vec.new<Event>(),
+        next_id: 1,
+        base_backoff_ms: base_backoff_ms,
+        max_backoff_ms: max_backoff_ms,
+    }
+    if path.is_empty() { return e }
+    if !std.sys.Fs.exists(path)? { return e }
+    let text = std.sys.Fs.read_text(path)?
+    let valid = ""
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let fields = parse_record(line)
+        if fields is .None { break }
+        if !e.apply(fields ?? Vec.new<str>()) { break }
+        valid.push("${line}\n")
+    }
+    // The torn/corrupt tail (if any) is truncated from the log so later
+    // appends stay readable.
+    e.log = valid
+    e
+}
+
+priv fn Engine.find(e: Engine, id: u64) -> Option<Execution> {
+    for x in e.execs {
+        if x.id == id { return .Some(x.clone()) }
+    }
+    .None
+}
+
+priv fn Engine.save(mut e: Engine, exec: Execution) {
+    let out = Vec.new<Execution>()
+    for x in e.execs {
+        if x.id == exec.id { out.push(exec.clone()) } else { out.push(x.clone()) }
+    }
+    e.execs = out
+}
+
+priv fn Engine.note(mut e: Engine, execution_id: u64, kind: str, detail: str) {
+    e.history.push(Event {
+        seq: e.history.len() + 1,
+        execution_id: execution_id,
+        kind: kind.clone(),
+        detail: detail.clone(),
+    })
+}
+
+// Append one event to the log before applying it in memory, so a failed
+// write leaves the engine unchanged. Returns false only if the event does
+// not apply, which live callers never produce.
+priv fn Engine.append(mut e: Engine, fields: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = record(fields)
+    if !e.path.is_empty() {
+        std.sys.write_text(e.path, "${e.log}${line}")?
+    }
+    e.log.push(line)
+    e.apply(fields)
+}
+
+// ---------- event application (live path and replay share this) ----------
+
+priv fn Engine.apply(mut e: Engine, f: Vec<str>) -> bool {
+    if f.len() < 2 { return false }
+    let op = f[0]
+    let id = num(f[1])
+    if op == "B" {
+        // B id key definition input now_ms nsteps (kind name compensate
+        // max_attempts timer_ms signal) * nsteps -- the whole plan is one
+        // record, so a crash cannot leave a half-defined execution.
+        if f.len() < 7 { return false }
+        let n = num(f[6])
+        if n == 0 || f.len() != 7 + 6 * n { return false }
+        if e.find(id) is .Some(_) { return false }
+        let steps = Vec.new<StepDef>()
+        let attempts = Vec.new<u64>()
+        let comp_attempts = Vec.new<u64>()
+        let outputs = Vec.new<str>()
+        let compensated = Vec.new<bool>()
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let base = 7 + 6 * i
+            let tries = num(f[base + 3])
+            steps.push(StepDef {
+                name: unescape(f[base + 1]),
+                kind: kind_of(num(f[base])),
+                compensate: unescape(f[base + 2]),
+                max_attempts: if tries == 0 { 1 } else { tries },
+                timer_ms: num(f[base + 4]),
+                signal: unescape(f[base + 5]),
+            })
+            attempts.push(0)
+            comp_attempts.push(0)
+            outputs.push("")
+            compensated.push(false)
+            i = i + 1
+        }
+        e.execs.push(Execution {
+            id: id,
+            definition: unescape(f[3]),
+            input: unescape(f[4]),
+            output: "",
+            error: "",
+            key: unescape(f[2]),
+            steps: steps,
+            current: 0,
+            state: ST_RUNNING,
+            cancelled: false,
+            attempts: attempts,
+            comp_attempts: comp_attempts,
+            outputs: outputs,
+            compensated: compensated,
+            comp_order: Vec.new<str>(),
+            comp_cursor: 0,
+            in_flight: false,
+            comp_in_flight: false,
+            retry_at_ms: 0,
+            timer_fire_at_ms: 0,
+            signals: Vec.new<SignalMsg>(),
+        })
+        if id >= e.next_id { e.next_id = id + 1 }
+        e.note(id, "started", "started ${unescape(f[3])}")
+        return true
+    }
+    let found = e.find(id)
+    if found is .None { return false }
+    let x = found ?? e.execs[0].clone()
+    if op == "A" && f.len() == 4 {
+        // Activity attempt started. A re-dispatch after a crash repeats the
+        // same attempt number and does not count as a new attempt.
+        let idx = num(f[2])
+        let attempt = num(f[3])
+        if x.state != ST_RUNNING || idx != x.current || idx >= x.steps.len() { return false }
+        if x.steps[idx].kind is .Activity {} else { return false }
+        if x.in_flight && attempt == x.attempts[idx] {
+            e.note(id, "attempt_restarted", "step ${x.steps[idx].name} attempt ${attempt} restarted after crash")
+            return true
+        }
+        if attempt != x.attempts[idx] + 1 { return false }
+        x.attempts[idx] = attempt
+        x.in_flight = true
+        x.retry_at_ms = 0
+        e.save(x)
+        e.note(id, "attempt_started", "step ${x.steps[idx].name} attempt ${attempt}")
+        return true
+    }
+    if op == "C" && f.len() == 4 {
+        let idx = num(f[2])
+        if x.state != ST_RUNNING || idx != x.current || idx >= x.steps.len() { return false }
+        let step = x.steps[idx]
+        if step.kind is .Signal {
+            // Consume the oldest buffered signal with this name.
+            let hit = false
+            let kept = Vec.new<SignalMsg>()
+            for s in x.signals {
+                let msg = s.clone()
+                if !hit && !msg.consumed && msg.name == step.signal {
+                    msg.consumed = true
+                    hit = true
+                }
+                kept.push(msg)
+            }
+            if !hit { return false }
+            x.signals = kept
+        }
+        x.outputs[idx] = unescape(f[3])
+        x.output = unescape(f[3])
+        x.current = idx + 1
+        x.in_flight = false
+        x.retry_at_ms = 0
+        x.timer_fire_at_ms = 0
+        e.save(x)
+        e.note(id, "step_completed", "step ${step.name} completed")
+        return true
+    }
+    if op == "F" && f.len() == 5 {
+        let idx = num(f[2])
+        if x.state != ST_RUNNING || idx != x.current || idx >= x.steps.len() { return false }
+        x.in_flight = false
+        x.retry_at_ms = num(f[4])
+        e.save(x)
+        e.note(id, "attempt_failed", "step ${x.steps[idx].name} attempt ${x.attempts[idx]} failed: ${unescape(f[3])}")
+        return true
+    }
+    if op == "X" && f.len() == 4 {
+        let idx = num(f[2])
+        if x.state != ST_RUNNING || idx != x.current || idx >= x.steps.len() { return false }
+        x.in_flight = false
+        x.retry_at_ms = 0
+        x.timer_fire_at_ms = 0
+        x.error = unescape(f[3])
+        x.state = ST_COMPENSATING
+        x.cancelled = false
+        x.comp_cursor = x.current
+        e.save(x)
+        e.note(id, "step_failed", "step ${x.steps[idx].name} failed permanently: ${x.error}")
+        return true
+    }
+    if op == "T" && f.len() == 4 {
+        let idx = num(f[2])
+        if x.state != ST_RUNNING || idx != x.current || idx >= x.steps.len() { return false }
+        if x.steps[idx].kind is .Timer {} else { return false }
+        x.timer_fire_at_ms = num(f[3])
+        e.save(x)
+        e.note(id, "timer_scheduled", "step ${x.steps[idx].name} fires at ${num(f[3])}")
+        return true
+    }
+    if op == "G" && f.len() == 4 {
+        if x.is_terminal() { return false }
+        x.signals.push(SignalMsg {
+            name: unescape(f[2]),
+            payload: unescape(f[3]),
+            consumed: false,
+        })
+        e.save(x)
+        e.note(id, "signal_received", "signal ${unescape(f[2])} received")
+        return true
+    }
+    if op == "U" && f.len() == 2 {
+        if x.state != ST_RUNNING { return false }
+        x.state = ST_COMPENSATING
+        x.cancelled = true
+        x.in_flight = false
+        x.retry_at_ms = 0
+        x.timer_fire_at_ms = 0
+        x.comp_cursor = x.current
+        e.save(x)
+        e.note(id, "cancel_requested", "cancel requested")
+        return true
+    }
+    if op == "Q" && f.len() == 4 {
+        // Compensation attempt started; same crash re-dispatch rule as "A".
+        let idx = num(f[2])
+        let attempt = num(f[3])
+        if x.state != ST_COMPENSATING || idx >= x.current { return false }
+        if x.comp_in_flight && attempt == x.comp_attempts[idx] {
+            e.note(id, "compensation_restarted", "compensate ${x.steps[idx].name} attempt ${attempt} restarted after crash")
+            return true
+        }
+        if attempt != x.comp_attempts[idx] + 1 { return false }
+        x.comp_attempts[idx] = attempt
+        x.comp_in_flight = true
+        x.retry_at_ms = 0
+        e.save(x)
+        e.note(id, "compensation_started", "compensate ${x.steps[idx].name} via ${x.steps[idx].compensate} attempt ${attempt}")
+        return true
+    }
+    if op == "K" && f.len() == 4 {
+        let idx = num(f[2])
+        if x.state != ST_COMPENSATING || idx >= x.current { return false }
+        x.compensated[idx] = true
+        x.comp_order.push(x.steps[idx].name.clone())
+        x.comp_cursor = idx
+        x.comp_in_flight = false
+        x.retry_at_ms = 0
+        e.save(x)
+        e.note(id, "compensation_completed", "compensated ${x.steps[idx].name}")
+        return true
+    }
+    if op == "Y" && f.len() == 5 {
+        let idx = num(f[2])
+        if x.state != ST_COMPENSATING || idx >= x.current { return false }
+        x.comp_in_flight = false
+        x.retry_at_ms = num(f[4])
+        e.save(x)
+        e.note(id, "compensation_failed", "compensate ${x.steps[idx].name} attempt ${x.comp_attempts[idx]} failed: ${unescape(f[3])}")
+        return true
+    }
+    if op == "Z" && f.len() == 4 {
+        // Compensation exhausted its budget: terminal failure, recorded in
+        // one event so a crash cannot resurrect the compensation.
+        let idx = num(f[2])
+        if x.state != ST_COMPENSATING || idx >= x.current { return false }
+        x.comp_in_flight = false
+        x.retry_at_ms = 0
+        x.state = ST_FAILED
+        x.error = unescape(f[3])
+        e.save(x)
+        e.note(id, "compensation_exhausted", "compensate ${x.steps[idx].name} exhausted: ${x.error}")
+        return true
+    }
+    if op == "E" && f.len() == 3 {
+        if x.state != ST_RUNNING || x.current < x.steps.len() { return false }
+        x.state = ST_COMPLETED
+        x.output = unescape(f[2])
+        e.save(x)
+        e.note(id, "completed", "completed")
+        return true
+    }
+    if op == "D" && f.len() == 4 {
+        if x.state != ST_COMPENSATING { return false }
+        let code = num(f[2])
+        if code != ST_FAILED && code != ST_COMPENSATED && code != ST_CANCELLED { return false }
+        x.state = code
+        x.error = unescape(f[3])
+        x.retry_at_ms = 0
+        e.save(x)
+        let kind = if code == ST_COMPENSATED { "compensated" } else if code == ST_CANCELLED { "cancelled" } else { "failed" }
+        e.note(id, kind, kind)
+        return true
+    }
+    false
+}
+
+// ---------- starting, signalling, cancelling ----------
+
+// Start an execution of `def` with `input`. Returns its id, or 0 when the
+// definition is invalid. The full step plan is persisted in the start
+// event, so recovery never needs the definition registered again.
+pub fn Engine.start(mut e: Engine, def: Definition, input: str, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    e.start_keyed("", def, input, now_ms)?
+}
+
+// Like `start`, but idempotent on `key`: if an execution with this key
+// already exists (including after a restart), its id is returned and no
+// new execution or event is created. An empty key never deduplicates.
+pub fn Engine.start_keyed(mut e: Engine, key: str, def: Definition, input: str, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !def.is_valid() { return 0 }
+    if !key.is_empty() {
+        for x in e.execs {
+            if x.key == key { return x.id }
+        }
+    }
+    let id = e.next_id
+    let fields = Vec.new<str>()
+    fields.push("B")
+    fields.push("${id}")
+    fields.push(escape(key))
+    fields.push(escape(def.name))
+    fields.push(escape(input))
+    fields.push("${now_ms}")
+    fields.push("${def.steps.len()}")
+    for s in def.steps {
+        fields.push("${kind_code(s.kind)}")
+        fields.push(escape(s.name))
+        fields.push(escape(s.compensate))
+        fields.push("${s.max_attempts}")
+        fields.push("${s.timer_ms}")
+        fields.push(escape(s.signal))
+    }
+    let _ = e.append(fields)?
+    id
+}
+
+// Deliver a signal. Signals are buffered durably and consumed in arrival
+// order by signal steps, whether they arrive before or after the step is
+// reached. Returns false for an unknown or terminal execution. Delivery
+// does not advance the execution; call `advance`/`tick`.
+pub fn Engine.signal(mut e: Engine, id: u64, name: str, payload: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = e.find(id)
+    if found is .None { return false }
+    if (found ?? e.execs[0].clone()).is_terminal() { return false }
+    e.append(["G", "${id}", escape(name), escape(payload)])?
+}
+
+// Request cancellation: completed steps are compensated in reverse order
+// on the next `advance`, ending in Cancelled (or Failed if a compensation
+// exhausts its budget). False for unknown, terminal, or already
+// compensating executions.
+pub fn Engine.cancel(mut e: Engine, id: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = e.find(id)
+    if found is .None { return false }
+    if (found ?? e.execs[0].clone()).state != ST_RUNNING { return false }
+    e.append(["U", "${id}"])?
+}
+
+// ---------- advancing ----------
+
+// Drive one execution until it blocks (timer not due, signal missing,
+// retry not due) or reaches a terminal state, running activity and
+// compensation attempts through `handler`. The handler returns .Ok(output)
+// on success or .Err(message) to fail the attempt. Returns the resulting
+// status (.Unknown for an unknown id).
+pub fn Engine.advance(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCall) -> Result<str, str>) -> Status needs { std.sys.Fs } fails { std.sys.IoError } {
+    let guard: u64 = 0
+    loop {
+        guard = guard + 1
+        if guard > 100000 { break }
+        let found = e.find(id)
+        if found is .None { return .Unknown }
+        let x = found ?? e.execs[0].clone()
+        if x.is_terminal() { return x.status_at(now_ms) }
+        if x.retry_at_ms > now_ms { return x.status_at(now_ms) }
+        if x.state == ST_COMPENSATING {
+            // Next compensation: highest completed step below the cursor
+            // that declares one and is not yet compensated.
+            let idx = x.comp_cursor
+            let target = 0
+            let has_target = false
+            loop {
+                if idx == 0 { break }
+                idx = idx - 1
+                let s = x.steps[idx]
+                if !x.compensated[idx] && s.kind is .Activity && !s.compensate.is_empty() {
+                    target = idx
+                    has_target = true
+                    break
+                }
+            }
+            if !has_target {
+                let code = if x.cancelled { ST_CANCELLED }
+                    else if x.comp_order.is_empty() { ST_FAILED }
+                    else { ST_COMPENSATED }
+                let _ = e.append(["D", "${id}", "${code}", escape(x.error)])?
+                continue
+            }
+            let step = x.steps[target]
+            let attempt = if x.comp_in_flight { x.comp_attempts[target] } else { x.comp_attempts[target] + 1 }
+            let _ = e.append(["Q", "${id}", "${target}", "${attempt}"])?
+            let result = handler(ActivityCall {
+                execution_id: id,
+                step: step.compensate.clone(),
+                original_step: step.name.clone(),
+                input: x.input.clone(),
+                step_output: x.outputs[target].clone(),
+                attempt: attempt,
+                compensating: true,
+                idempotency_key: "${id}:${step.name}:compensate:${attempt}",
+            })
+            match result {
+                .Ok(out) => {
+                    let _ = e.append(["K", "${id}", "${target}", escape(out)])?
+                }
+                .Err(msg) => {
+                    if attempt >= step.max_attempts {
+                        let _ = e.append(["Z", "${id}", "${target}", escape(msg)])?
+                    } else {
+                        let retry_at = now_ms + backoff_ms(e.base_backoff_ms, e.max_backoff_ms, attempt)
+                        let _ = e.append(["Y", "${id}", "${target}", escape(msg), "${retry_at}"])?
+                    }
+                }
+            }
+            continue
+        }
+        // Running.
+        if x.current >= x.steps.len() {
+            let _ = e.append(["E", "${id}", escape(x.output)])?
+            continue
+        }
+        let idx = x.current
+        let step = x.steps[idx]
+        if step.kind is .Timer {
+            if x.timer_fire_at_ms == 0 {
+                let _ = e.append(["T", "${id}", "${idx}", "${now_ms + step.timer_ms}"])?
+                continue
+            }
+            if x.timer_fire_at_ms > now_ms { return .WaitingTimer }
+            let _ = e.append(["C", "${id}", "${idx}", escape(x.output)])?
+            continue
+        }
+        if step.kind is .Signal {
+            let payload = ""
+            let hit = false
+            for s in x.signals {
+                if !hit && !s.consumed && s.name == step.signal {
+                    payload = s.payload.clone()
+                    hit = true
+                }
+            }
+            if !hit { return .WaitingSignal }
+            let _ = e.append(["C", "${id}", "${idx}", escape(payload)])?
+            continue
+        }
+        // Activity step.
+        let attempt = if x.in_flight { x.attempts[idx] } else { x.attempts[idx] + 1 }
+        let _ = e.append(["A", "${id}", "${idx}", "${attempt}"])?
+        let call_input = if idx == 0 { x.input.clone() } else { x.output.clone() }
+        let result = handler(ActivityCall {
+            execution_id: id,
+            step: step.name.clone(),
+            original_step: step.name.clone(),
+            input: call_input,
+            step_output: "",
+            attempt: attempt,
+            compensating: false,
+            idempotency_key: "${id}:${step.name}:${attempt}",
+        })
+        match result {
+            .Ok(out) => {
+                let _ = e.append(["C", "${id}", "${idx}", escape(out)])?
+            }
+            .Err(msg) => {
+                if attempt >= step.max_attempts {
+                    let _ = e.append(["X", "${id}", "${idx}", escape(msg)])?
+                } else {
+                    let retry_at = now_ms + backoff_ms(e.base_backoff_ms, e.max_backoff_ms, attempt)
+                    let _ = e.append(["F", "${id}", "${idx}", escape(msg), "${retry_at}"])?
+                }
+            }
+        }
+    }
+    let found = e.find(id)
+    if found is .None { return .Unknown }
+    (found ?? e.execs[0].clone()).status_at(now_ms)
+}
+
+// Advance every non-terminal execution once (each until it blocks or
+// terminates) and summarize the outcomes.
+pub fn Engine.tick(mut e: Engine, now_ms: u64, handler: (ActivityCall) -> Result<str, str>) -> TickStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stats = TickStats { advanced: 0, completed: 0, failed: 0, compensated: 0, cancelled: 0, blocked: 0 }
+    let ids = Vec.new<u64>()
+    for x in e.execs {
+        if !x.is_terminal() { ids.push(x.id) }
+    }
+    for id in ids {
+        let status = e.advance(id, now_ms, handler)?
+        stats.advanced = stats.advanced + 1
+        if status is .Completed { stats.completed = stats.completed + 1 }
+        else if status is .Failed { stats.failed = stats.failed + 1 }
+        else if status is .Compensated { stats.compensated = stats.compensated + 1 }
+        else if status is .Cancelled { stats.cancelled = stats.cancelled + 1 }
+        else { stats.blocked = stats.blocked + 1 }
+    }
+    stats
+}
+
+// ---------- inspection ----------
+
+pub fn Engine.execution(e: Engine, id: u64) -> Option<Execution> {
+    e.find(id)
+}
+
+pub fn Engine.executions(e: Engine) -> Vec<Execution> {
+    let out = Vec.new<Execution>()
+    for x in e.execs { out.push(x.clone()) }
+    out
+}
+
+pub fn Engine.active_count(e: Engine) -> u64 {
+    let n: u64 = 0
+    for x in e.execs {
+        if !x.is_terminal() { n = n + 1 }
+    }
+    n
+}
+
+// Full event history of one execution, in log order.
+pub fn Engine.history_of(e: Engine, id: u64) -> Vec<Event> {
+    let out = Vec.new<Event>()
+    for ev in e.history {
+        if ev.execution_id == id { out.push(ev.clone()) }
+    }
+    out
+}
+
+pub fn Engine.event_count(e: Engine) -> u64 {
+    e.history.len()
+}
