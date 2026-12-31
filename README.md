@@ -118,7 +118,9 @@ background — the caller drives progress with `advance`/`tick`, which
 makes timers, retry timing and tests fully deterministic. Use
 `next_wake()` (`Option<u64>`, so `.Some(0)` is distinct from no
 time-based wake-up; it covers retries, timers, signal deadlines and the
-workflow deadline) to schedule the next wake-up; fire and retry times
+workflow deadline) to schedule the next wake-up (a signal step with a matching signal already buffered
+reports no wait-deadline wake — advance can consume it now; the
+workflow deadline still wakes); fire and retry times
 saturate at `u64` max instead of wrapping.
 
 The handler receives an `ActivityCall` (`execution_id`, `step`,
@@ -157,7 +159,7 @@ step passes the previous output through unchanged.
 | `definition_versioned(name, version, steps)` / `workflow_deadline(def, ms)` | Definition with a persisted version / whole-workflow deadline (passing it starts compensation). |
 | `compensation_budget(step, n)` / `step_timeout(step, ms)` / `signal_step_timeout(name, signal, ms)` | Independent compensation budget, cooperative activity timeout, signal-wait timeout. |
 | `e.signal_with_id(id, delivery_id, name, payload)` / `e.signal_expiring(id, delivery_id, name, payload, expires_at)` | Idempotent signal delivery (dedupe by delivery id across restarts); expiring buffered signals are skipped, not consumed. |
-| `e.resume_compensation(id, now, handler)` | Re-arm exhausted compensations with a fresh budget and drive them. |
+| `e.resume_compensation(id, now, handler)` | Re-arm exhausted compensations with a fresh budget and drive them; retrying after a crash between the resume record and driving drives them (no second resume record). |
 | `e.advance_budget(id, now, handler, max_events)` / `e.tick_budget(now, handler, max_events)` | Bounded progress; truncation/deferral is reported, never silent. |
 | `e.compact()` / `e.should_compact()` | Atomically rewrite the log as header + per-execution snapshots (state and history preserved). |
 | `e.stats()` / `e.log_seq()` / `e.log_head()` / `e.log_bytes()` / `e.recovered_torn_bytes()` / `e.is_poisoned()` / `e.is_diverged()` / `e.advance_truncated()` / `e.last_now_ms()` | Observability: counts, chain position, torn-tail recovery, writer-fence state. |
@@ -195,7 +197,10 @@ compensations ran), `pending_signals(name)`, `next_wake()` /
   compensations with a fresh budget (attempt numbering restarts, the
   idempotency key does not: dedupe compensations on the key, never on
   the attempt, so an ambiguous failure, a crash re-dispatch and a
-  resume all apply the side effect once). Otherwise the execution ends
+  resume all apply the side effect once; retrying
+  `resume_compensation` after a crash between its record and
+  driving drives the re-armed compensations rather than reporting
+  `.Compensating` without calling the handler). Otherwise the execution ends
   `.Compensated` (or `.Cancelled`; `.Failed` when there was nothing to
   compensate). Cancelling after the last step completed is refused.
   The handler sees compensations with `compensating=true`, `step` set to
@@ -216,8 +221,15 @@ compensations ran), `pending_signals(name)`, `next_wake()` /
   millisecond before, they are still consumable; an explicit expiry
   of 0 is refused rather than silently meaning never-expires, and
   expiry identifies the exact buffered signal, anonymous ones
-  included), and signals are refused while
-  compensating or terminal. Hard limits (`MAX_STEPS`, `MAX_NAME_BYTES`,
+  included), and new signals are refused while
+  compensating or terminal — but an exact redelivery of an
+  already-landed delivery id is still a no-op success then, so a
+  producer retrying an ambiguous delivery is not told it failed. Consumed signals with a delivery id
+  are retained as dedupe tombstones; consumed anonymous signals
+  carry no dedupe identity and are pruned from memory amortized
+  (and at compaction/replay), so an anonymous expire/consume
+  cycle does not retain every payload for the life of the engine.
+  Hard limits (`MAX_STEPS`, `MAX_NAME_BYTES`,
   `MAX_INPUT_BYTES`, `MAX_OUTPUT_BYTES`, `MAX_ERROR_BYTES`,
   `MAX_SIGNAL_PAYLOAD_BYTES`, `MAX_PENDING_SIGNALS`,
   `MAX_HISTORY_PER_EXECUTION`, `MAX_TERMINAL_RETAINED`) are enforced
@@ -306,7 +318,8 @@ snapshots are validated against the live-path invariants (attempt
 budgets, in-flight targets, pending-signal cap, delivery-id dedupe,
 settle-state consistency, count fields bounded by the record itself),
 so an impossible snapshot is corruption, not a stuck execution;
-consumed signals without a delivery id are pruned by compaction,
+consumed signals without a delivery id are pruned by compaction
+(in the snapshot and in the live engine alike),
 while pending signals and dedupe identities are retained.
 Corruption with further records after it is mid-log corruption: `open`
 fails with `std.Malformed` and leaves the file untouched for quarantine
@@ -321,7 +334,11 @@ or input differs. Durability of an acknowledged event rests on the
 `std.sys.Fs` layer honouring its sync contract — the host filesystem
 does; a volatile layer such as `MemFs` cannot survive power loss.
 
-**Single writer.** `open`, every append and `compact` run under an
+**Single writer.** The log path must be a regular file: a symlink,
+directory, FIFO or device there is refused at `open` (point the
+engine at the real file, not a link to it), and a non-regular file
+swapped in after open is fenced as divergence on append/`compact`
+rather than written through. `open`, every append and `compact` run under an
 exclusive advisory lock (sentinel `.<leaf>.lock` beside the log), and
 every append fences on the on-disk log being byte-for-byte this
 engine's acknowledged prefix. A length + tail-head check would miss a
@@ -331,10 +348,17 @@ log that only fails at the next reopen; the fence therefore compares
 the whole file, so a durable append costs O(log size) and compaction
 is what bounds that cost. Everything else on the append path is
 indexed in memory (execution id/key/uid maps, per-execution history
-buckets, an undo journal instead of a full-state clone, and a
-settle-order heap for terminal-retention pruning), so find, note,
-start dedupe and rollback are O(1) amortized in the number of
-executions and retained events; the indexes are rebuilt by replay
+buckets, an undo journal instead of a full-state clone, a
+settle-order heap for terminal-retention pruning, and per-execution
+signal indexes — delivery-id map, pending counter and per-name FIFO
+queues holding exactly the names with pending signals — so retained
+consumed-signal dedupe tombstones are never
+rescanned or recloned per delivery, consumption, expiry or status
+check, and the fence compares the on-disk bytes against the
+acknowledged log without copying it), so find, note, start dedupe,
+signal delivery and rollback
+are O(1) amortized in the number of executions, retained events and
+retained signal tombstones; the indexes are rebuilt by replay
 and never persisted, so the WAL format is unchanged. A
 second engine on the same file is a snapshot whose writes fail
 explicitly once the first writer has appended (`is_diverged()` /
@@ -346,7 +370,11 @@ the header plus one snapshot record per execution carrying full state
 and retained history (at most `MAX_HISTORY_PER_EXECUTION` events per
 execution; temp file mode `0600`, stable flush, rename, directory
 flush); a crash mid-compaction leaves either the old or the new log,
-both valid, and appends chain from the snapshot head. Only retained
+both valid, and appends chain from the snapshot head. Repeating
+`compact()` is byte-identical; a `compact` that cannot take the
+writer lock with no log file on disk (e.g. a missing parent
+directory) fails retryably without poisoning the engine, exactly
+like a failed append. Only retained
 executions are snapshotted (active and resumable always, plus the
 most recently settled `MAX_TERMINAL_RETAINED` others), so compaction
 bounds execution count as well as per-event overhead. Payloads are
@@ -381,7 +409,7 @@ failing order compensated=true undone=charge,reserve error=card declined
 blood test
 ```
 
-106 tests cover the happy path with output chaining, invalid definitions,
+117 tests cover the happy path with output chaining, invalid definitions,
 retry backoff timing, reverse-order saga compensation (including the
 failed/in-flight step itself), compensation retries, exhaustion,
 partial settlement and resume, independent compensation budgets,
@@ -423,7 +451,14 @@ executions rejected, identical retained set across compaction and
 replay), budget-of-1 never overshooting an attempt+outcome pair
 (activity or compensation, handler not called) while a later
 single-event timer execution still progresses in the same tick, and
-stale-engine compaction fencing.
+stale-engine compaction fencing. The r8 differential wave
+(fsync/atomicity/idempotency/timer residual) adds: exact signal
+redelivery as a no-op after terminal/compensating, resume-retry
+driving after a crash between the resume record and advance,
+symlink log paths refused at open and crafted symlink swaps fenced
+on append and compaction, missing-parent compaction as a retryable
+failure, `next_wake` with a buffered matching signal, and
+byte-identical repeated compaction with header-only log recovery.
 Tested with Blood toolchain 0.0.28.
 
 ## License
