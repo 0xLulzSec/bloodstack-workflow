@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.28
+        run: |
+          set -euo pipefail
+          asset="blood-0.0.28-linux-x86_64.tar.gz"
+          curl -fsSL -o "/tmp/$asset" "https://github.com/anomalyco/blood/releases/download/v0.0.28/$asset"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/$asset" | sha256sum -c -
+          mkdir -p /tmp/blood-0.0.28
+          tar -xzf "/tmp/$asset" -C /tmp/blood-0.0.28
+          blood_bin="$(find /tmp/blood-0.0.28 -type f -name blood | head -n 1)"
+          test -n "$blood_bin"
+          chmod +x "$blood_bin"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+      - name: Check
+        run: blood check
+      - name: Test
+        run: blood test
