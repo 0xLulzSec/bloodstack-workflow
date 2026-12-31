@@ -173,7 +173,7 @@ synchronously inside `advance`/`tick` on the caller's thread.
 ## Example
 
 ```bash
-blood run
+cd examples && blood run
 ```
 
 Runs an order workflow that blocks on a signal, reopens the engine from

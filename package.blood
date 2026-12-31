@@ -2,8 +2,6 @@
 Package {
     name: "bloodstack_workflow"
     version: "0.1.0"
-    toolchain: "0.0.28"
-    entry: "bloodstack_workflow.main"
-    caps: [.Fs, .Stdio]
+    caps: []
     deps: []
 }

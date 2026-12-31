@@ -4,20 +4,34 @@ namespace bloodstack_workflow
 //
 // A workflow is an ordered list of steps: activities (run through a caller
 // supplied handler), timers (wait a duration), and signal waits (wait for a
-// named external message). Every state change is an event appended to a
-// checksummed write-ahead log *before* it is applied in memory, and opening
-// an engine replays the log through the exact same `apply` path used live,
-// so recovered state is by construction the state the log describes. A torn
-// final record (a crash mid-write) fails its checksum on replay and is
-// dropped with anything after it.
+// named external message). Every state change is one checksummed record
+// appended to the write-ahead log and flushed to stable storage
+// (`SyncMode.Stable`, plus a parent-directory flush when the file is first
+// created) before the change is acknowledged to the caller; opening an
+// engine replays the log through the exact same `apply` path used live, so
+// recovered state is by construction the state the log describes. Appends
+// never rewrite earlier records, so a torn final record (a crash or power
+// loss mid-append) can only lose the unacknowledged tail: it fails its
+// checksum on replay, is dropped with anything after it, and is truncated
+// from the file during `open` before any new append. Durability of an
+// acknowledged event therefore rests on the `std.sys.Fs` layer honouring
+// its sync contract (the host `SystemFs` does; a volatile layer such as
+// `MemFs` obviously cannot survive power loss).
 //
 // Durability semantics:
 //   * A completed step is never re-run after a crash: its completion event
-//     is in the log before the next step starts.
+//     is durable in the log before the next step starts.
 //   * An activity attempt that started but never recorded an outcome (a
 //     crash inside the handler) is re-dispatched after recovery with the
-//     *same* attempt number and idempotency key, so handlers can dedupe a
-//     side effect that may already have happened. Delivery is at-least-once.
+//     *same* attempt number. The idempotency key identifies the logical
+//     operation (`"<uid>:<step>"`, `"<uid>:<step>:compensate"`), not the
+//     attempt, so it is also identical across ordinary retries: a handler
+//     that dedupes on the key suppresses a side effect that landed before
+//     an ambiguous failure (e.g. a gateway timeout reported as `.Err`).
+//     Delivery is at-least-once. `uid` is persisted in the start record
+//     and derived from the execution id, key, definition and input, so an
+//     id reused after a torn start record still yields a different key
+//     whenever the workflow or input differs.
 //   * Failed activities retry with exponential backoff up to their attempt
 //     budget. Exhausting it starts saga compensation: the compensations of
 //     already-completed steps run in reverse order, each with its own retry
@@ -140,8 +154,8 @@ pub enum Status {
 // when `compensating` is true (then `step` is the compensation name,
 // `original_step` the step being undone, and `step_output` its output).
 // `input` is the previous step's output, or the workflow input for the
-// first step. `idempotency_key` is stable across a crash re-dispatch of
-// the same attempt.
+// first step. `idempotency_key` identifies the logical operation and is
+// stable across retries and crash re-dispatches; `attempt` is separate.
 pub struct ActivityCall {
     pub execution_id: u64
     pub step: str
@@ -188,6 +202,9 @@ const ST_CANCELLED: u64 = 5
 
 pub struct Execution {
     pub id: u64
+    // Stable identity persisted in the start record; the prefix of every
+    // idempotency key this execution hands to handlers.
+    pub uid: str
     pub definition: str
     pub input: str
     // Output of the most recently completed step ("" before any).
@@ -207,7 +224,11 @@ pub struct Execution {
     comp_cursor: u64
     in_flight: bool
     comp_in_flight: bool
+    // Explicit scheduled flags: a fire/retry time of 0 is a real time
+    // (due at epoch 0), never a "not scheduled" sentinel.
+    retry_scheduled: bool
     retry_at_ms: u64
+    timer_scheduled: bool
     timer_fire_at_ms: u64
     signals: Vec<SignalMsg>
 }
@@ -222,11 +243,15 @@ pub fn Execution.status_at(e: Execution, now_ms: u64) -> Status {
     if e.state == ST_COMPENSATED { return .Compensated }
     if e.state == ST_CANCELLED { return .Cancelled }
     if e.state == ST_COMPENSATING { return .Compensating }
-    if e.retry_at_ms > now_ms { return .WaitingRetry }
+    if e.retry_scheduled && e.retry_at_ms > now_ms { return .WaitingRetry }
     if e.current < e.steps.len() {
         let step = e.steps[e.current]
-        if step.kind is .Timer && e.timer_fire_at_ms > 0 { return .WaitingTimer }
-        if step.kind is .Signal { return .WaitingSignal }
+        if step.kind is .Timer && e.timer_scheduled && e.timer_fire_at_ms > now_ms {
+            return .WaitingTimer
+        }
+        if step.kind is .Signal && e.pending_signals(step.signal) == 0 {
+            return .WaitingSignal
+        }
     }
     .Running
 }
@@ -275,15 +300,25 @@ pub fn Execution.pending_signals(e: Execution, signal: str) -> u64 {
     n
 }
 
-// Earliest time at which `advance` could make progress again (a due retry
-// or timer), or 0 when progress needs a signal, a handler, or is terminal.
-pub fn Execution.next_wake_ms(e: Execution) -> u64 {
-    if e.is_terminal() { return 0 }
-    if e.retry_at_ms > 0 { return e.retry_at_ms }
+// Earliest time at which `advance` could make progress again (a scheduled
+// retry or timer), or .None when progress needs a signal or a handler, or
+// the execution is terminal. .Some(0) is a real wake time (due at epoch
+// 0), distinct from .None.
+pub fn Execution.next_wake(e: Execution) -> Option<u64> {
+    if e.is_terminal() { return .None }
+    if e.retry_scheduled { return .Some(e.retry_at_ms) }
     if e.state == ST_RUNNING && e.current < e.steps.len() {
-        if e.steps[e.current].kind is .Timer { return e.timer_fire_at_ms }
+        if e.steps[e.current].kind is .Timer && e.timer_scheduled {
+            return .Some(e.timer_fire_at_ms)
+        }
     }
-    0
+    .None
+}
+
+// Compatibility form of `next_wake`: 0 means either "due at epoch 0" or
+// "no time-based wake-up"; prefer `next_wake` to tell them apart.
+pub fn Execution.next_wake_ms(e: Execution) -> u64 {
+    e.next_wake() ?? 0
 }
 
 pub struct Engine {
@@ -294,19 +329,34 @@ pub struct Engine {
     next_id: u64
     base_backoff_ms: u64
     max_backoff_ms: u64
+    // Set when a failed append could not be repaired back to the last
+    // acknowledged log prefix: further appends are refused rather than
+    // written after a possibly torn record. Reopen to recover.
+    poisoned: bool
+}
+
+const U64_MAX: u64 = 18446744073709551615
+
+// Saturating addition for fire/retry times: a huge duration pins the
+// wake time at U64_MAX instead of wrapping into the past.
+fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b { U64_MAX } else { a + b }
 }
 
 // Exponential backoff for the given attempt (1-based):
-// base, 2*base, 4*base, ... capped at max_ms.
+// base, 2*base, 4*base, ... capped at max_ms. A zero base or cap means
+// no delay; doubling saturates at the cap instead of overflowing, and
+// the loop runs at most ~64 iterations for any attempt count.
 pub fn backoff_ms(base_ms: u64, max_ms: u64, attempt: u64) -> u64 {
-    let delay = base_ms
+    if base_ms == 0 || max_ms == 0 { return 0 }
+    let delay = if base_ms > max_ms { max_ms } else { base_ms }
     let i: u64 = 1
     loop {
         if i >= attempt || delay >= max_ms { break }
-        delay = delay * 2
+        delay = if delay > max_ms / 2 { max_ms } else { delay * 2 }
         i = i + 1
     }
-    if delay > max_ms { max_ms } else { delay }
+    delay
 }
 
 // ---------- log encoding ----------

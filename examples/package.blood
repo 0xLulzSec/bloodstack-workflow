@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_workflow; not part of the library.
+Package {
+    name: "bloodstack_workflow_example"
+    version: "0.1.0"
+    entry: "bloodstack_workflow.main"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "bloodstack_workflow", source: .Path { path: ".." }, caps: [] }
+    ]
+}

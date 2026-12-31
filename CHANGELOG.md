@@ -5,6 +5,11 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Library shape for registry listing (bloodbank): removed `entry` from the
+  library manifest, declared `caps: []` (smallest true set; see manifest),
+  moved the example program to the `examples/` workspace member, and pinned
+  the toolchain in `workspace.blood`.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added
