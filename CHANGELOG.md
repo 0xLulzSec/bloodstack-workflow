@@ -7,6 +7,32 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Fixed
 
+- Audit fixes: `advance` no longer mutates the clamped clock before
+  appending — the clock now moves only inside append's apply, under
+  the rollback journal (the trailing `N` clock record carries the
+  observed time), so a failed append leaves `last_now_ms` exactly
+  where it was instead of poisoned into the future. Keyed-start
+  dedupe normalizes `max_attempts`/`comp_max_attempts` of 0 to 1
+  before comparing, minting the uid, and persisting, so a
+  struct-literal definition with 0 budgets deduplicates against
+  itself and against the normalized `activity_step(..., 1)`
+  spelling instead of conflicting on every retry.
+
+- Perf r5: the append/note path no longer clones or scans all
+  executions and retained history per append. In-memory indexes
+  (execution id/key/uid), per-execution history buckets with an
+  amortized head compaction, tombstone slots, a settle-order heap
+  for terminal-retention pruning and an undo journal for append
+  rollback make find/save/note/start-dedupe/prune/rollback O(1)
+  amortized (heap pop O(log n)) in executions and retained events.
+  Indexes are rebuilt by replay and never persisted: the WAL format
+  and bytes for a given workload are unchanged. The single-writer
+  fence still compares the whole on-disk log per durable append
+  (O(log size), bounded by compaction) — that is what catches a
+  same-length in-place edit of an earlier record.
+
+### Fixed
+
 - Differential-review r4: terminal executions are no longer retained
   without bound — at most `MAX_TERMINAL_RETAINED` (1024)
   non-resumable settled executions (most recently settled, with

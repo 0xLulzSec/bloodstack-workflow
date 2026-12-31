@@ -51,7 +51,7 @@ test "happy path runs steps in order and chains outputs" {
             } else { .Ok("shipped") }
         })?
         assert status is .Completed
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.output == "shipped"
         assert (x.step_output("reserve") ?? "") == "reserved"
         assert x.step_output("nope") is .None
@@ -85,14 +85,14 @@ test "failed activity retries after exponential backoff" {
         let e = Engine.open_with("w.wal", 100, 10000)?
         let id = e.start(definition("flaky", [activity_step("call_api", "", 5)]), "x", 0)?
         assert e.advance(id, 0, { call => flaky_handler(call) })? is .WaitingRetry
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.next_wake_ms() == 100
         // Not due yet: no new attempt, no new events.
         let events = e.event_count()
         assert e.advance(id, 99, { call => flaky_handler(call) })? is .WaitingRetry
         assert e.event_count() == events
         assert e.advance(id, 100, { call => flaky_handler(call) })? is .WaitingRetry
-        let x2 = e.execution(id) ?? e.execs[0].clone()
+        let x2 = e.execution(id) ?? e.executions()[0].clone()
         assert x2.next_wake_ms() == 300
         assert x2.attempts_of("call_api") == 2
         assert e.advance(id, 300, { call => flaky_handler(call) })? is .Completed
@@ -115,7 +115,7 @@ test "exhausted step compensates completed steps in reverse order" {
         assert e.advance(id, 10, { call => ship_fails_handler(call) })? is .WaitingRetry
         // Third ship attempt exhausts the budget; refund then release run.
         assert e.advance(id, 30, { call => ship_fails_handler(call) })? is .Compensated
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.error == "no courier"
         let undone = x.compensated_steps()
         assert undone.len() == 2
@@ -130,7 +130,7 @@ test "failure with nothing to compensate ends Failed" {
         let e = Engine.open_with("w.wal", 10, 100)?
         let id = e.start(definition("one", [activity_step("only", "", 1)]), "x", 0)?
         assert e.advance(id, 0, { _call => .Err("nope") })? is .Failed
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.error == "nope"
         assert x.compensated_steps().is_empty()
     }
@@ -146,11 +146,11 @@ test "compensation retries, then succeeds" {
         // Ship fails permanently, first refund attempt fails, retry is due
         // after 100ms backoff.
         assert e.advance(id, 0, { call => comp_retry_handler(call) })? is .Compensating
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.next_wake_ms() == 100
         assert e.advance(id, 99, { call => comp_retry_handler(call) })? is .Compensating
         assert e.advance(id, 100, { call => comp_retry_handler(call) })? is .Compensated
-        let done = e.execution(id) ?? e.execs[0].clone()
+        let done = e.execution(id) ?? e.executions()[0].clone()
         assert done.compensated_steps()[0] == "charge"
     }
 }
@@ -164,7 +164,7 @@ test "compensation exhausting its budget ends PartiallyCompensated" {
         ]), "x", 0)?
         assert e.advance(id, 0, { call => comp_fails_handler(call) })? is .Compensating
         assert e.advance(id, 10, { call => comp_fails_handler(call) })? is .PartiallyCompensated
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         // The original failure is preserved; the compensation error is
         // reported separately instead of overwriting it.
         assert x.error == "lost"
@@ -183,19 +183,19 @@ test "timer blocks until due and survives reopen without extending" {
             activity_step("finish", "", 1),
         ]), "x", 1000)?
         assert e.advance(id, 1000, { call => ok_handler(call) })? is .WaitingTimer
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.current_step() == "cooling_off"
         assert x.next_wake_ms() == 6000
         assert e.advance(id, 5999, { call => ok_handler(call) })? is .WaitingTimer
         // Reopen (restart): the fire time comes from the log, unchanged.
         let reopened = Engine.open("w.wal")?
-        let y = reopened.execution(id) ?? reopened.execs[0].clone()
+        let y = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert y.next_wake_ms() == 6000
         assert reopened.advance(id, 5999, { call => ok_handler(call) })? is .WaitingTimer
         assert reopened.advance(id, 6000, { call =>
             if call.step == "finish" { .Ok("finished") } else { .Err("re-ran ${call.step}") }
         })? is .Completed
-        let done = reopened.execution(id) ?? reopened.execs[0].clone()
+        let done = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert done.output == "finished"
     }
 }
@@ -211,10 +211,10 @@ test "signals buffer early, consume in order, ignore other names" {
         // Delivered before the steps are reached; buffered durably.
         assert e.signal(id, "approve", "alice")?
         assert e.signal(id, "reject", "mallory")?
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.pending_signals("approve") == 1
         assert e.advance(id, 0, { call => ok_handler(call) })? is .WaitingSignal
-        let y = e.execution(id) ?? e.execs[0].clone()
+        let y = e.execution(id) ?? e.executions()[0].clone()
         assert (y.step_output("first_approval") ?? "") == "alice"
         assert y.current_step() == "second_approval"
         // The unrelated "reject" signal does not unblock it.
@@ -222,7 +222,7 @@ test "signals buffer early, consume in order, ignore other names" {
         assert e.advance(id, 0, { call =>
             if call.input == "bob" { .Ok("published") } else { .Err("wrong payload") }
         })? is .Completed
-        let done = e.execution(id) ?? e.execs[0].clone()
+        let done = e.execution(id) ?? e.executions()[0].clone()
         assert (done.step_output("second_approval") ?? "") == "bob"
         assert done.pending_signals("reject") == 1
         // Terminal executions refuse signals.
@@ -247,7 +247,7 @@ test "cancel compensates completed steps and ends Cancelled" {
                 .Ok("released")
             } else { .Err("unexpected ${call.step}") }
         })? is .Cancelled
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.compensated_steps()[0] == "reserve"
         assert !e.cancel(id)?
         assert !e.cancel(9999)?
@@ -269,7 +269,7 @@ test "crash replay: reopening between steps never re-runs completed steps" {
         })? is .WaitingSignal
         // Crash + restart while waiting for the signal.
         let e2 = Engine.open_with("w.wal", 100, 1000)?
-        let x = e2.execution(id) ?? e2.execs[0].clone()
+        let x = e2.execution(id) ?? e2.executions()[0].clone()
         assert x.current_step() == "await_payment"
         assert (x.step_output("reserve") ?? "") == "reserved"
         assert e2.signal(id, "paid", "txn-1")?
@@ -279,7 +279,7 @@ test "crash replay: reopening between steps never re-runs completed steps" {
             if call.step == "ship" && call.input == "txn-1" { .Ok("shipped") }
             else { .Err("re-ran ${call.step}") }
         })? is .Completed
-        let done = e3.execution(id) ?? e3.execs[0].clone()
+        let done = e3.execution(id) ?? e3.executions()[0].clone()
         assert done.attempts_of("reserve") == 1
         assert done.output == "shipped"
     }
@@ -297,7 +297,7 @@ test "crash mid-activity re-dispatches same attempt and idempotency key" {
         let log = std.sys.Fs.read_text("w.wal")?
         std.sys.write_text("w.wal", "${log}${next_record(e, ["A", "${id}", "0", "1"])}")?
         let recovered = Engine.open("w.wal")?
-        let x = recovered.execution(id) ?? recovered.execs[0].clone()
+        let x = recovered.execution(id) ?? recovered.executions()[0].clone()
         assert x.attempts_of("charge") == 1
         assert x.status_at(0) is .Running
         // The re-dispatch carries attempt 1 and the same idempotency key,
@@ -310,7 +310,7 @@ test "crash mid-activity re-dispatches same attempt and idempotency key" {
                 } else { .Err("wrong attempt/key: ${call.attempt} ${call.idempotency_key}") }
             } else { .Ok("sent") }
         })? is .Completed
-        let done = recovered.execution(id) ?? recovered.execs[0].clone()
+        let done = recovered.execution(id) ?? recovered.executions()[0].clone()
         assert done.attempts_of("charge") == 1
         let kinds = Vec.new<str>()
         for ev in recovered.history_of(id) { kinds.push(ev.kind.clone()) }
@@ -336,7 +336,7 @@ test "crash mid-compensation re-dispatches same compensation attempt" {
         // A second compensation attempt started and crashed mid-handler.
         std.sys.write_text("w.wal", "${log}${next_record(e, ["Q", "${id}", "0", "2"])}")?
         let recovered = Engine.open_with("w.wal", 10, 100)?
-        let rx = recovered.execution(id) ?? recovered.execs[0].clone()
+        let rx = recovered.execution(id) ?? recovered.executions()[0].clone()
         let want_comp_key = "${rx.uid}:charge:compensate"
         assert recovered.advance(id, 10, { call =>
             if call.compensating && call.step == "refund" && call.attempt == 2
@@ -359,7 +359,7 @@ test "crash after final step completion still completes on recovery" {
         let recovered = Engine.open("w.wal")?
         // No handler call is needed: the execution just settles.
         assert recovered.advance(id, 0, { _call => .Err("must not run") })? is .Completed
-        let x = recovered.execution(id) ?? recovered.execs[0].clone()
+        let x = recovered.execution(id) ?? recovered.executions()[0].clone()
         assert x.output == "done"
     }
 }
@@ -373,11 +373,11 @@ test "torn final record is dropped and later appends stay readable" {
         let log = std.sys.Fs.read_text("w.wal")?
         std.sys.write_text("w.wal", "${log}G\t${id}\tpaid\tpartial")?
         let recovered = Engine.open("w.wal")?
-        let x = recovered.execution(id) ?? recovered.execs[0].clone()
+        let x = recovered.execution(id) ?? recovered.executions()[0].clone()
         assert x.pending_signals("paid") == 1
         assert recovered.signal(id, "paid", "txn-2")?
         let again = Engine.open("w.wal")?
-        let y = again.execution(id) ?? again.execs[0].clone()
+        let y = again.execution(id) ?? again.executions()[0].clone()
         assert y.pending_signals("paid") == 2
     }
 }
@@ -389,7 +389,7 @@ test "corrupt record stops replay at that point" {
         let log = std.sys.Fs.read_text("w.wal")?
         std.sys.write_text("w.wal", "${log}G\t${id}\tpaid\ttxn\t#1\n")?
         let recovered = Engine.open("w.wal")?
-        let x = recovered.execution(id) ?? recovered.execs[0].clone()
+        let x = recovered.execution(id) ?? recovered.executions()[0].clone()
         assert x.pending_signals("paid") == 0
         assert recovered.event_count() == 1
     }
@@ -408,7 +408,7 @@ test "history is identical before and after replay" {
         let after = Vec.new<str>()
         for ev in reopened.history_of(id) { after.push("${ev.seq}:${ev.kind}:${ev.detail}") }
         assert std.text.join(before, "|") == std.text.join(after, "|")
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert x.status_at(30) is .Compensated
         assert x.compensated_steps().len() == 2
     }
@@ -442,14 +442,14 @@ test "escaping round-trips through the log" {
         ]), weird, 0)?
         assert e.signal(id, "go", weird)?
         let reopened = Engine.open("w.wal")?
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert x.input == weird
         assert reopened.advance(id, 0, { call =>
             if call.input == "tab\there\nnewline 100% ünïcode ✓" { .Ok(call.input.clone()) }
             else { .Err("mangled") }
         })? is .Completed
         let again = Engine.open("w.wal")?
-        let y = again.execution(id) ?? again.execs[0].clone()
+        let y = again.execution(id) ?? again.executions()[0].clone()
         assert y.output == weird
     }
 }
@@ -471,9 +471,9 @@ test "tick advances all executions and summarizes" {
         assert stats2.advanced == 1
         assert stats2.completed == 1
         assert e.active_count() == 0
-        let x = e.execution(fast) ?? e.execs[0].clone()
+        let x = e.execution(fast) ?? e.executions()[0].clone()
         assert x.status_at(60000) is .Completed
-        let y = e.execution(slow) ?? e.execs[0].clone()
+        let y = e.execution(slow) ?? e.executions()[0].clone()
         assert y.status_at(60000) is .Completed
     }
 }
@@ -498,7 +498,7 @@ test "zero timer at epoch zero completes with exactly one timer record" {
         let kinds = Vec.new<str>()
         for ev in e.history_of(id) { kinds.push(ev.kind.clone()) }
         assert std.text.join(kinds, ",") == "started,timer_scheduled,step_completed,attempt_started,step_completed,completed"
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.next_wake() is .None
     }
 }
@@ -514,7 +514,7 @@ test "timer scheduled at epoch zero replays as due, not unscheduled" {
         let log = std.sys.Fs.read_text("w.wal")?
         std.sys.write_text("w.wal", "${log}${next_record(e, ["T", "${id}", "0", "0"])}")?
         let recovered = Engine.open("w.wal")?
-        let x = recovered.execution(id) ?? recovered.execs[0].clone()
+        let x = recovered.execution(id) ?? recovered.executions()[0].clone()
         assert x.next_wake() is .Some(0)
         assert x.status_at(0) is .Running
         // No second T record is appended on recovery.
@@ -530,7 +530,7 @@ test "timer scheduled at epoch zero replays as due, not unscheduled" {
         let dup = "${log2}${next_record(e2, t_fields)}${record_v2(e2.log_seq() + 2, record_digest(e2.log_seq() + 1, e2.log_head(), t_fields), ["T", "${id2}", "0", "9999"])}"
         std.sys.write_text("v.wal", dup)?
         let rec2 = Engine.open("v.wal")?
-        let y = rec2.execution(id2) ?? rec2.execs[0].clone()
+        let y = rec2.execution(id2) ?? rec2.executions()[0].clone()
         assert y.next_wake() is .Some(5000)
         assert std.sys.Fs.read_text("v.wal")? == "${log2}${next_record(e2, t_fields)}"
     }
@@ -540,7 +540,7 @@ test "zero backoff at epoch zero retries in place without busy loop" {
     provide { std.sys.MemFs } {
         let e = Engine.open_with("w.wal", 0, 0)?
         let id = e.start(definition("flaky", [activity_step("call_api", "", 3)]), "x", 0)?
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         let want_key = "${x.uid}:call_api"
         // Attempt 1 fails ambiguously; attempt 2 must carry the identical
         // idempotency key so a deduping handler suppresses the duplicate.
@@ -549,7 +549,7 @@ test "zero backoff at epoch zero retries in place without busy loop" {
             else if call.attempt < 2 { .Err("gateway timeout after charge") }
             else { .Ok("charged once") }
         })? is .Completed
-        let done = e.execution(id) ?? e.execs[0].clone()
+        let done = e.execution(id) ?? e.executions()[0].clone()
         assert done.attempts_of("call_api") == 2
         assert done.output == "charged once"
     }
@@ -562,7 +562,7 @@ test "compensation key is stable across compensation retries" {
             activity_step("charge", "refund", 3),
             activity_step("ship", "", 1),
         ]), "x", 0)?
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         let want_comp_key = "${x.uid}:charge:compensate"
         assert e.advance(id, 0, { call =>
             if call.step == "ship" { .Err("lost") }
@@ -611,7 +611,7 @@ test "id reused after torn start record yields a different uid" {
     provide { std.sys.MemFs } {
         let e = Engine.open("w.wal")?
         let a = e.start(saga_def(), "sku-7", 0)?
-        let first = e.execution(a) ?? e.execs[0].clone()
+        let first = e.execution(a) ?? e.executions()[0].clone()
         // The start record is torn away entirely (crash mid-append before
         // acknowledgement): the id is reused, but a different input must
         // not inherit the old idempotency identity.
@@ -619,7 +619,7 @@ test "id reused after torn start record yields a different uid" {
         let reopened = Engine.open("w.wal")?
         let b = reopened.start(saga_def(), "sku-OTHER", 0)?
         assert b == a
-        let second = reopened.execution(b) ?? reopened.execs[0].clone()
+        let second = reopened.execution(b) ?? reopened.executions()[0].clone()
         assert second.uid != first.uid
     }
 }
@@ -641,7 +641,7 @@ test "torn tail at every byte offset keeps acknowledged records" {
             std.sys.write_text("w.wal", "${good}${third[0..cut]}")?
             let recovered = Engine.open("w.wal")?
             assert recovered.event_count() == 2
-            let x = recovered.execution(id) ?? recovered.execs[0].clone()
+            let x = recovered.execution(id) ?? recovered.executions()[0].clone()
             assert x.pending_signals("paid") == 1
             assert std.sys.Fs.read_text("w.wal")? == good
             cut = cut + 1
@@ -657,7 +657,7 @@ test "torn tail at every byte offset keeps acknowledged records" {
         let recovered = Engine.open("w.wal")?
         assert recovered.signal(id, "paid", "txn-2")?
         let again = Engine.open("w.wal")?
-        let y = again.execution(id) ?? again.execs[0].clone()
+        let y = again.execution(id) ?? again.executions()[0].clone()
         assert y.pending_signals("paid") == 2
     }
 }
@@ -683,7 +683,7 @@ test "failed append leaves engine and file unchanged and stays usable" {
         assert id == 1
         assert e.advance(id, 0, { call => ok_handler(call) })? is .Completed
         let reopened = Engine.open("missing/w.wal")?
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert x.status_at(0) is .Completed
     }
 }
@@ -702,7 +702,7 @@ test "backoff and fire times saturate instead of wrapping" {
             activity_step("go", "", 1),
         ]), "x", 10)?
         assert e.advance(id, 10, { call => ok_handler(call) })? is .WaitingTimer
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.next_wake() is .Some(18446744073709551615)
         assert e.advance(id, 18446744073709551615, { call => ok_handler(call) })? is .Completed
     }
@@ -725,7 +725,7 @@ test "illegal replay transitions are rejected and truncated" {
         let log2 = std.sys.Fs.read_text("v.wal")?
         std.sys.write_text("v.wal", "${log2}${next_record(e2, ["C", "${id2}", "0", "forged"])}")?
         let rec2 = Engine.open("v.wal")?
-        let y = rec2.execution(id2) ?? rec2.execs[0].clone()
+        let y = rec2.execution(id2) ?? rec2.executions()[0].clone()
         assert y.pending_signals("go") == 1
         assert y.current_step() == "wait"
         assert std.sys.Fs.read_text("v.wal")? == log2
@@ -746,7 +746,7 @@ test "legacy start record without uid still replays" {
             "0", "charge", "refund", "3", "0", ""])
         std.sys.write_text("w.wal", legacy)?
         let e = Engine.open("w.wal")?
-        let x = e.execution(7) ?? e.execs[0].clone()
+        let x = e.execution(7) ?? e.executions()[0].clone()
         assert x.uid == "legacy-7"
         assert e.advance(7, 0, { call =>
             if call.idempotency_key == "legacy-7:charge" { .Ok("charged") }
@@ -853,7 +853,7 @@ test "hash chain detects deleted swapped duplicated and edited records" {
         // The intact log still opens and replays fully.
         std.sys.write_text("w.wal", good)?
         let ok = Engine.open("w.wal")?
-        let x = ok.execution(id) ?? ok.execs[0].clone()
+        let x = ok.execution(id) ?? ok.executions()[0].clone()
         assert x.pending_signals("paid") == 2
         assert ok.recovered_torn_bytes() == 0
         assert ok.log_seq() == 4
@@ -886,7 +886,7 @@ test "failed step itself is compensated for partial side effects" {
             if call.step == "charge" { .Err("gateway timeout after debit") }
             else { .Ok("done:${call.step}") }
         })? is .Compensated
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         let undone = x.compensated_steps()
         assert undone.len() == 2
         assert undone[0] == "charge"
@@ -917,7 +917,7 @@ test "cancel after crash mid-activity compensates the in-flight step" {
             if call.compensating { .Ok("undone:${call.original_step}") }
             else { .Err("must not run ${call.step}") }
         })? is .Cancelled
-        let x = recovered.execution(id) ?? recovered.execs[0].clone()
+        let x = recovered.execution(id) ?? recovered.executions()[0].clone()
         let undone = x.compensated_steps()
         assert undone.len() == 2
         assert undone[0] == "charge"
@@ -936,7 +936,7 @@ test "completed step without compensation settles PartiallyCompensated" {
         assert e.advance(id, 0, { call =>
             if call.step == "ship" { .Err("lost") } else { .Ok("done:${call.step}") }
         })? is .PartiallyCompensated
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.partial_compensation
         assert x.compensated_steps()[0] == "charge"
         // Nothing is parked, so resume is a no-op.
@@ -958,7 +958,7 @@ test "exhausted compensation does not stop the rest and can resume" {
             else if call.step == "refund" { .Err("refund gateway down") }
             else { .Ok("done:${call.step}") }
         })? is .PartiallyCompensated
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.error == "lost"
         assert x.compensation_error == "refund gateway down"
         assert x.compensated_steps().len() == 1
@@ -969,13 +969,13 @@ test "exhausted compensation does not stop the rest and can resume" {
             if call.compensating && call.step == "refund" { .Ok("refunded") }
             else { .Err("unexpected ${call.step}") }
         })? is .Compensated
-        let done = reopened.execution(id) ?? reopened.execs[0].clone()
+        let done = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert !done.partial_compensation
         assert done.compensated_steps().len() == 2
         assert (done.compensation_output("charge") ?? "") == "refunded"
         // History replays identically after resume.
         let again = Engine.open_with("w.wal", 0, 0)?
-        let y = again.execution(id) ?? again.execs[0].clone()
+        let y = again.execution(id) ?? again.executions()[0].clone()
         assert y.status_at(0) is .Compensated
         assert again.event_count() == reopened.event_count()
     }
@@ -993,7 +993,7 @@ test "compensation budget is independent of the step budget" {
             else if call.compensating && call.attempt < 3 { .Err("gateway down") }
             else { .Ok("done:${call.step}") }
         })? is .Compensated
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.compensation_attempts_of("charge") == 3
     }
 }
@@ -1024,7 +1024,7 @@ test "permanent error fails immediately without consuming retries" {
             if call.step == "charge" { .Err(permanent_error("card declined")) }
             else { .Ok("done:${call.step}") }
         })? is .Compensated
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.attempts_of("charge") == 1
         assert x.error == "card declined"
         let undone = x.compensated_steps()
@@ -1045,7 +1045,7 @@ test "activity timeout deadline reaches handler and timeout error retries" {
             else if call.attempt < 2 { .Err(timeout_error("overran cooperative deadline")) }
             else { .Ok("done") }
         })? is .WaitingRetry
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.next_wake() is .Some(1100)
         assert e.advance(id, 1100, { call =>
             if call.deadline_ms == 1600 { .Ok("done") }
@@ -1064,7 +1064,7 @@ test "workflow deadline starts compensation and is a wake time" {
         ]), 5000)
         let id = e.start(def, "sku-7", 1000)?
         assert e.advance(id, 1000, { call => ok_handler(call) })? is .WaitingSignal
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.created_at_ms == 1000
         assert x.deadline_at_ms == 6000
         assert x.next_wake() is .Some(6000)
@@ -1073,12 +1073,12 @@ test "workflow deadline starts compensation and is a wake time" {
             if call.compensating && call.step == "release" { .Ok("released") }
             else { .Err("unexpected ${call.step}") }
         })? is .Cancelled
-        let done = e.execution(id) ?? e.execs[0].clone()
+        let done = e.execution(id) ?? e.executions()[0].clone()
         assert done.deadline_exceeded
         assert done.compensated_steps()[0] == "reserve"
         // Deadline survives replay.
         let reopened = Engine.open("w.wal")?
-        let y = reopened.execution(id) ?? reopened.execs[0].clone()
+        let y = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert y.deadline_at_ms == 6000
         assert y.deadline_exceeded
     }
@@ -1093,17 +1093,17 @@ test "signal timeout fails the wait and compensates" {
             activity_step("ship", "", 1),
         ]), "sku-7", 1000)?
         assert e.advance(id, 1000, { call => ok_handler(call) })? is .WaitingSignal
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.next_wake() is .Some(3000)
         // Reopen does not extend the signal deadline.
         let reopened = Engine.open("w.wal")?
-        let y = reopened.execution(id) ?? reopened.execs[0].clone()
+        let y = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert y.next_wake() is .Some(3000)
         assert reopened.advance(id, 2999, { call => ok_handler(call) })? is .WaitingSignal
         assert reopened.advance(id, 3000, { call =>
             if call.compensating { .Ok("released") } else { .Err("unexpected ${call.step}") }
         })? is .Compensated
-        let done = reopened.execution(id) ?? reopened.execs[0].clone()
+        let done = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert done.error == "signal timeout: paid"
         assert done.compensated_steps()[0] == "reserve"
     }
@@ -1126,11 +1126,11 @@ test "signal delivery id deduplicates across restarts and conflicts refuse" {
         assert e.event_count() == events
         let reopened = Engine.open("w.wal")?
         assert reopened.signal_with_id(id, "delivery-1", "approve", "alice")?
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert x.pending_signals("approve") == 1
         // Consumed once; the second wait still blocks.
         assert reopened.advance(id, 0, { call => ok_handler(call) })? is .WaitingSignal
-        let y = reopened.execution(id) ?? reopened.execs[0].clone()
+        let y = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert (y.step_output("first") ?? "") == "alice"
         assert reopened.signal_with_id(id, "delivery-2", "approve", "bob")?
         assert reopened.advance(id, 0, { call => ok_handler(call) })? is .Completed
@@ -1193,7 +1193,7 @@ test "expired buffered signal is skipped not consumed" {
         for ev in e.history_of(id) { kinds.push(ev.kind.clone()) }
         assert std.text.join(kinds, ",").contains("signal_expired")
         let reopened = Engine.open("w.wal")?
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert (x.step_output("wait") ?? "") == "fresh"
     }
 }
@@ -1211,7 +1211,7 @@ test "clock regression is clamped and never rewinds schedules" {
         assert e.advance(id, 0, { call => ok_handler(call) })? is .WaitingTimer
         assert e.event_count() == events
         assert e.last_now_ms() == 1000
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.next_wake() is .Some(6000)
         assert e.advance(id, 6000, { call => ok_handler(call) })? is .Completed
     }
@@ -1226,7 +1226,7 @@ test "backoff configuration persists in the log header" {
         // (base 100) wins over the new arguments.
         let reopened = Engine.open_with("w.wal", 99999, 99999)?
         assert reopened.advance(id, 100, { call => flaky_handler(call) })? is .WaitingRetry
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert x.next_wake() is .Some(300)
         assert reopened.advance(id, 300, { call => flaky_handler(call) })? is .Completed
     }
@@ -1237,19 +1237,19 @@ test "deterministic jitter is bounded and reproducible" {
         let e1 = Engine.open_with_jitter("a.wal", 1000, 10000, true)?
         let id1 = e1.start_keyed("k", definition("flaky", [activity_step("call_api", "", 5)]), "x", 0)?
         assert e1.advance(id1, 0, { _call => .Err("boom") })? is .WaitingRetry
-        let x1 = e1.execution(id1) ?? e1.execs[0].clone()
+        let x1 = e1.execution(id1) ?? e1.executions()[0].clone()
         let wake1 = x1.next_wake_ms()
         assert wake1 >= 1000 && wake1 <= 1250
         // Same identity in another log: identical jitter.
         let e2 = Engine.open_with_jitter("b.wal", 1000, 10000, true)?
         let id2 = e2.start_keyed("k", definition("flaky", [activity_step("call_api", "", 5)]), "x", 0)?
         assert e2.advance(id2, 0, { _call => .Err("boom") })? is .WaitingRetry
-        let x2 = e2.execution(id2) ?? e2.execs[0].clone()
+        let x2 = e2.execution(id2) ?? e2.executions()[0].clone()
         assert x2.next_wake_ms() == wake1
         // Jitter setting persists across reopen without the flag.
         let reopened = Engine.open_with("a.wal", 1000, 10000)?
         assert reopened.advance(id1, wake1, { _call => .Err("boom") })? is .WaitingRetry
-        let y = reopened.execution(id1) ?? reopened.execs[0].clone()
+        let y = reopened.execution(id1) ?? reopened.executions()[0].clone()
         assert y.next_wake_ms() >= wake1 + 2000 && y.next_wake_ms() <= wake1 + 2500
     }
 }
@@ -1315,7 +1315,7 @@ test "compaction snapshots state and history and chain continues" {
         let hist_after = Vec.new<str>()
         for ev in reopened.history_of(flaky) { hist_after.push("${ev.seq}:${ev.kind}:${ev.detail}") }
         assert std.text.join(hist_before, "|") == std.text.join(hist_after, "|")
-        let fx = reopened.execution(flaky) ?? reopened.execs[0].clone()
+        let fx = reopened.execution(flaky) ?? reopened.executions()[0].clone()
         assert fx.status_at(0) is .Completed
         assert fx.attempts_of("call_api") == 30
         // Keyed dedupe and signal dedupe survive compaction.
@@ -1327,7 +1327,7 @@ test "compaction snapshots state and history and chain continues" {
         assert reopened.advance(active, 0, { call => ok_handler(call) })? is .WaitingTimer
         assert reopened.advance(active, 5000, { call => ok_handler(call) })? is .Completed
         let again = Engine.open_with("w.wal", 0, 0)?
-        let ax = again.execution(active) ?? again.execs[0].clone()
+        let ax = again.execution(active) ?? again.executions()[0].clone()
         assert ax.status_at(5000) is .Completed
         assert again.stats().executions == 2
         assert again.stats().terminal == 2
@@ -1347,7 +1347,7 @@ test "compaction of a legacy log migrates it to the v2 chain" {
         let e = Engine.open("w.wal")?
         assert e.compact()?
         let reopened = Engine.open("w.wal")?
-        let x = reopened.execution(7) ?? reopened.execs[0].clone()
+        let x = reopened.execution(7) ?? reopened.executions()[0].clone()
         assert x.uid == "legacy-7"
         assert reopened.start_keyed("order-7", definition("pay", [
             activity_step("charge", "refund", 3),
@@ -1366,7 +1366,7 @@ test "definition version is persisted and key conflicts refuse" {
         assert e.start_keyed("order-9", v2, "x", 0)? == 0
         assert e.start_keyed("order-9", v1, "x", 0)? == id
         let reopened = Engine.open("w.wal")?
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert x.definition_version == "v1"
         assert reopened.start_keyed("order-9", v2, "x", 0)? == 0
     }
@@ -1408,7 +1408,7 @@ test "pending signal buffer is bounded" {
         let events = e.event_count()
         assert !e.signal(id, "go", "one-too-many")?
         assert e.event_count() == events
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.pending_signals("go") == MAX_PENDING_SIGNALS
     }
 }
@@ -1431,7 +1431,7 @@ test "oversized handler output fails permanently and compensates" {
         assert e.advance(id, 0, { call =>
             if call.step == "blob" { .Ok(big.clone()) } else { .Ok("done:${call.step}") }
         })? is .Compensated
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.error == "step output exceeds limit"
         assert x.attempts_of("blob") == 1
     }
@@ -1454,7 +1454,7 @@ test "unknown op and premature settle records are rejected" {
         std.sys.write_text("w.wal", "${log}${next_record(e, ["D", "${id}", "4", ""])}")?
         let recovered2 = Engine.open("w.wal")?
         assert recovered2.event_count() == 1
-        let x = recovered2.execution(id) ?? recovered2.execs[0].clone()
+        let x = recovered2.execution(id) ?? recovered2.executions()[0].clone()
         assert x.status_at(0) is .Running
         // Out-of-order compensation target: ship fails, then a forged Q
         // for a step that is not the next target is rejected.
@@ -1486,7 +1486,7 @@ test "replay of thousands of events rebuilds identical state" {
         assert e.event_count() == 4002
         let reopened = Engine.open_with("w.wal", 0, 0)?
         assert reopened.event_count() == 4002
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert x.attempts_of("call_api") == 2000
         assert x.output == "done"
         assert reopened.log_seq() == e.log_seq()
@@ -1509,7 +1509,7 @@ test "trailing blank lines are truncated not bricked by next append" {
         assert std.sys.Fs.read_text("w.wal")? == log
         assert recovered.signal(id, "paid", "txn-1")?
         let again = Engine.open("w.wal")?
-        let x = again.execution(id) ?? again.execs[0].clone()
+        let x = again.execution(id) ?? again.executions()[0].clone()
         assert x.pending_signals("paid") == 1
         // A file containing only blank lines is an empty log, not a
         // prefix that poisons the first append.
@@ -1541,7 +1541,7 @@ test "invalid utf8 torn tail truncates but mid-log invalid utf8 refuses" {
         assert std.sys.Fs.read("w.wal")? == good
         assert recovered.signal(id, "paid", "txn-2")?
         let again = Engine.open("w.wal")?
-        let x = again.execution(id) ?? again.execs[0].clone()
+        let x = again.execution(id) ?? again.executions()[0].clone()
         assert x.pending_signals("paid") == 2
         // Invalid UTF-8 with valid records after it is mid-log
         // corruption: open refuses and leaves the file untouched.
@@ -1591,7 +1591,7 @@ test "uid is a 128-bit hash not a small modular hash" {
     provide { std.sys.MemFs } {
         let e = Engine.open("w.wal")?
         let id = e.start(saga_def(), "sku-7", 0)?
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.uid.starts_with("wf-")
         assert x.uid.len() == 35
     }
@@ -1618,7 +1618,7 @@ test "rejected calls do not poison the clamped clock" {
         assert e.last_now_ms() == 1000
         // The timer still schedules from the real now, not a poisoned one.
         assert e.advance(id, 1000, { call => ok_handler(call) })? is .WaitingTimer
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.next_wake() is .Some(6000)
         assert e.advance(id, 6000, { call => ok_handler(call) })? is .Completed
         // Advancing a terminal execution is a no-op, clock included.
@@ -1665,7 +1665,7 @@ test "snapshot with more than 4096 signals replays after compaction" {
     provide { std.sys.MemFs } {
         let e = Engine.open("w.wal")?
         let id = e.start(definition("waiter", [signal_step("wait", "go")]), "x", 0)?
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         let fields = snap_fields(e, x)
         // No signals, no comp_order, one history event: sig_n sits six
         // fields from the end. Splice in 4097 consumed signals with
@@ -1712,7 +1712,7 @@ test "snapshot history count overflow is rejected not a crash" {
     provide { std.sys.MemFs } {
         let e = Engine.open("w.wal")?
         let id = e.start(definition("one", [activity_step("only", "", 1)]), "x", 0)?
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         let fields = snap_fields(e, x)
         // Drop the trailing last_now field (older snapshot form):
         // hist_n is then four fields from the end (one history event).
@@ -1738,7 +1738,7 @@ test "snapshot with impossible compensation state is rejected" {
     provide { std.sys.MemFs } {
         let e = Engine.open("w.wal")?
         let id = e.start(saga_def(), "sku-7", 0)?
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         let header: Vec<str> = ["H", "1000", "60000", "0"]
         // comp_in_flight with comp_current far past the step list:
         // advance would stick in Compensating forever.
@@ -1766,7 +1766,7 @@ test "snapshot pending signals cannot bypass the pending cap or dedupe" {
     provide { std.sys.MemFs } {
         let e = Engine.open("w.wal")?
         let id = e.start(definition("waiter", [signal_step("wait", "go")]), "x", 0)?
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         let fields = snap_fields(e, x)
         let sig_at = fields.len() - 6
         let crafted = Vec.new<str>()
@@ -1810,7 +1810,7 @@ test "signal redelivery with a different expiry is a conflict" {
         assert e.signal_expiring(id, "d1", "go", "payload", 1000)?
         assert !e.signal_expiring(id, "d1", "go", "payload", 999999)?
         assert !e.signal_with_id(id, "d1", "go", "payload")?
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.pending_signals("go") == 1
     }
 }
@@ -1830,7 +1830,7 @@ test "resume compensation runs parked targets in reverse order" {
             else if call.step == "undo_c" || call.step == "undo_a" { .Err("gateway down") }
             else { .Ok("done:${call.step}") }
         })? is .PartiallyCompensated
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert std.text.join(x.compensated_steps(), ",") == "b"
         // Resume after a restart: parked c then a, strict reverse order.
         let reopened = Engine.open_with("w.wal", 0, 0)?
@@ -1841,7 +1841,7 @@ test "resume compensation runs parked targets in reverse order" {
         })?
         assert status is .Compensated
         assert std.text.join(order, ",") == "c,a"
-        let y = reopened.execution(id) ?? reopened.execs[0].clone()
+        let y = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert std.text.join(y.compensated_steps(), ",") == "b,c,a"
     }
 }
@@ -1859,7 +1859,7 @@ test "failed start append does not poison the clamped clock" {
         assert e.last_now_ms() == 0
         std.sys.Fs.make_dir_all("missing")?
         let id = e.start(saga_def(), "sku-7", 1000)?
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.created_at_ms == 1000
         assert e.last_now_ms() == 1000
         // Dedupe hit observes no clock either.
@@ -1923,14 +1923,14 @@ test "compaction preserves every execution state and stays drivable" {
         let reopened = Engine.open_with("w.wal", 1000, 60000)?
         assert reopened.event_count() == events
         assert reopened.stats().executions == 8
-        let rx = reopened.execution(retry) ?? reopened.execs[0].clone()
+        let rx = reopened.execution(retry) ?? reopened.executions()[0].clone()
         assert rx.status_at(0) is .WaitingRetry
         assert rx.next_wake() is .Some(1000)
-        let tx = reopened.execution(timer) ?? reopened.execs[0].clone()
+        let tx = reopened.execution(timer) ?? reopened.executions()[0].clone()
         assert tx.next_wake() is .Some(5000)
-        let sx = reopened.execution(sig) ?? reopened.execs[0].clone()
+        let sx = reopened.execution(sig) ?? reopened.executions()[0].clone()
         assert sx.next_wake() is .Some(9000)
-        let cx = reopened.execution(comping) ?? reopened.execs[0].clone()
+        let cx = reopened.execution(comping) ?? reopened.executions()[0].clone()
         assert cx.status_at(0) is .Compensating
         assert cx.next_wake() is .Some(1000)
         // Every preserved state still drives to its terminal outcome.
@@ -1953,7 +1953,7 @@ test "older snapshot without trailing clock still replays" {
             timer_step("cooling", 5000), activity_step("finish", "", 1),
         ]), "x", 0)?
         assert e.advance(id, 100000, { call => ok_handler(call) })? is .WaitingTimer
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         let fields = snap_fields(e, x)
         let older = fields.slice(0, fields.len() - 1)
         let header: Vec<str> = ["H", "1000", "60000", "0"]
@@ -2007,7 +2007,7 @@ test "compaction prunes consumed anonymous signals keeps dedupe ids" {
         assert e.advance(id, 500, { call => ok_handler(call) })? is .WaitingSignal
         assert e.compact()?
         let reopened = Engine.open("w.wal")?
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert x.pending_signals("go") == 0
         assert reopened.signal_expiring(id, "d1", "go", "also-stale", 100)?
         assert !reopened.signal_expiring(id, "d1", "go", "OTHER", 100)?
@@ -2093,7 +2093,7 @@ test "workflow deadline survives restart plus clock rollback" {
         assert reopened.advance(id, 0, { call => ok_handler(call) })? is .WaitingTimer
         // At the deadline, compensation starts despite the timer.
         assert reopened.advance(id, 10000, { call => ok_handler(call) })? is .Cancelled
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert x.deadline_exceeded
         assert std.text.join(x.compensated_steps(), ",") == "charge"
     }
@@ -2138,7 +2138,7 @@ test "consumed identified signal dedupes across compaction" {
         let reopened = Engine.open("w.wal")?
         // Terminal execution refuses signals regardless of dedupe.
         assert !reopened.signal_with_id(id, "d1", "go", "first")?
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert (x.step_output("wait") ?? "") == "first"
         assert (x.step_output("wait2") ?? "") == "second"
     }
@@ -2150,19 +2150,19 @@ test "uid distinguishes version and deadline for reused id" {
         let a = e1.start_keyed("k", definition_versioned("pay", "v1", [
             activity_step("charge", "refund", 1),
         ]), "x", 0)?
-        let x1 = e1.execution(a) ?? e1.execs[0].clone()
+        let x1 = e1.execution(a) ?? e1.executions()[0].clone()
         let e2 = Engine.open("")?
         let b = e2.start_keyed("k", definition_versioned("pay", "v2", [
             activity_step("charge", "refund", 1),
         ]), "x", 0)?
-        let x2 = e2.execution(b) ?? e2.execs[0].clone()
+        let x2 = e2.execution(b) ?? e2.executions()[0].clone()
         assert a == b
         assert x1.uid != x2.uid
         let e3 = Engine.open("")?
         let c = e3.start_keyed("k", workflow_deadline(definition_versioned("pay", "v1", [
             activity_step("charge", "refund", 1),
         ]), 5000), "x", 0)?
-        let x3 = e3.execution(c) ?? e3.execs[0].clone()
+        let x3 = e3.execution(c) ?? e3.executions()[0].clone()
         assert x1.uid != x3.uid
     }
 }
@@ -2181,7 +2181,7 @@ test "failed step compensation parked then resumed after restart" {
             else if call.step == "refund" { .Err("gateway down") }
             else { .Ok("done:${call.step}") }
         })? is .PartiallyCompensated
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert std.text.join(x.compensated_steps(), ",") == "reserve"
         assert x.error == "declined"
         let reopened = Engine.open_with("w.wal", 0, 0)?
@@ -2191,7 +2191,7 @@ test "failed step compensation parked then resumed after restart" {
             .Ok("refunded")
         })? is .Compensated
         assert std.text.join(order, ",") == "charge"
-        let y = reopened.execution(id) ?? reopened.execs[0].clone()
+        let y = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert std.text.join(y.compensated_steps(), ",") == "reserve,charge"
         assert y.error == "declined"
     }
@@ -2218,7 +2218,7 @@ test "clock observation without a schedule persists across reopen" {
         assert reopened.signal(id, "go", "p")?
         // Rolled-back clock cannot schedule the timer before 55000.
         assert reopened.advance(id, 100, { call => ok_handler(call) })? is .WaitingTimer
-        let x = reopened.execution(id) ?? reopened.execs[0].clone()
+        let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert x.next_wake() is .Some(55000)
         // Completing a timer at t=50000 captures no clock in C/E either.
         let e2 = Engine.open("v.wal")?
@@ -2320,7 +2320,7 @@ test "retained history is capped per execution and survives snapshot" {
         assert hist[hist.len() - 1].kind == "completed"
         // The capped history snapshots and replays identically, and
         // the total count survives with it.
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         let header: Vec<str> = ["H", "0", "0", "0"]
         let snap = snap_fields(e, x)
         let text = "${record_v2(1, "", header)}${record_v2(2, record_digest(1, "", header), snap)}"
@@ -2354,7 +2354,7 @@ test "tick budget rotates so one execution cannot starve the rest" {
             if call.execution_id == a { .Err("boom") } else { .Ok("done") }
         }, 3)?
         assert stats.deferred == 1
-        let bx = e.execution(b) ?? e.execs[0].clone()
+        let bx = e.execution(b) ?? e.executions()[0].clone()
         assert bx.attempts_of("go") == 0
         // Tick 2 rotates: b is served first and completes instead of
         // the retry loop consuming the budget again.
@@ -2362,7 +2362,7 @@ test "tick budget rotates so one execution cannot starve the rest" {
             if call.execution_id == a { .Err("boom") } else { .Ok("done") }
         }, 3)?
         assert stats2.completed == 1
-        let bx2 = e.execution(b) ?? e.execs[0].clone()
+        let bx2 = e.execution(b) ?? e.executions()[0].clone()
         assert bx2.status_at(0) is .Completed
         // Rotation survives reopening between ticks: the newest
         // history event names the last-served execution.
@@ -2378,7 +2378,7 @@ test "tick budget rotates so one execution cannot starve the rest" {
             if call.execution_id == a2 { .Err("boom") } else { .Ok("done") }
         }, 3)?
         assert second.completed == 1
-        let bx3 = reopened.execution(b2) ?? reopened.execs[0].clone()
+        let bx3 = reopened.execution(b2) ?? reopened.executions()[0].clone()
         assert bx3.status_at(0) is .Completed
         // Attempt+outcome is an atomic pair: a budget of 3 records
         // one pair and truncates instead of overshooting to 4, and a
@@ -2483,7 +2483,7 @@ test "compensation handler deadline is not the passed workflow deadline" {
         // Deadline-triggered rollback settles Cancelled with
         // deadline_exceeded set (not PartiallyCompensated).
         assert status is .Cancelled
-        let done = e.execution(id) ?? e.execs[0].clone()
+        let done = e.execution(id) ?? e.executions()[0].clone()
         assert done.deadline_exceeded
         assert done.compensated_steps()[0] == "charge"
     }
@@ -2518,7 +2518,7 @@ test "signal expiry identifies the exact anonymous signal" {
         std.sys.write_text("u.wal", "${log3}${next_record(e3, ["V", "${id3}", "go", "d1", "100", "forged"])}")?
         let reopened3 = Engine.open("u.wal")?
         assert reopened3.recovered_torn_bytes() > 0
-        let x3 = reopened3.execution(id3) ?? reopened3.execs[0].clone()
+        let x3 = reopened3.execution(id3) ?? reopened3.executions()[0].clone()
         assert x3.pending_signals("go") == 1
         // Legacy 4-field expiry records still replay.
         let e4 = Engine.open("t.wal")?
@@ -2527,7 +2527,7 @@ test "signal expiry identifies the exact anonymous signal" {
         let log4 = std.sys.Fs.read_text("t.wal")?
         std.sys.write_text("t.wal", "${log4}${next_record(e4, ["V", "${id4}", "go", "d1"])}")?
         let reopened4 = Engine.open("t.wal")?
-        let x4 = reopened4.execution(id4) ?? reopened4.execs[0].clone()
+        let x4 = reopened4.execution(id4) ?? reopened4.executions()[0].clone()
         assert x4.pending_signals("go") == 0
         assert reopened4.signal(id4, "go", "fresh")?
         assert reopened4.advance(id4, 500, { call => ok_handler(call) })? is .Completed
@@ -2546,14 +2546,14 @@ test "signal expiry boundary is at or after expiry and zero is refused" {
         let id2 = e2.start(definition("waiter", [signal_step("wait", "go")]), "x", 0)?
         assert e2.signal_expiring(id2, "d1", "go", "p", 1000)?
         assert e2.advance(id2, 1000, { call => ok_handler(call) })? is .WaitingSignal
-        let x2 = e2.execution(id2) ?? e2.execs[0].clone()
+        let x2 = e2.execution(id2) ?? e2.executions()[0].clone()
         assert x2.pending_signals("go") == 0
         // An explicit expiry of 0 is refused, not silently immortal;
         // the never-expires forms keep working.
         let e3 = Engine.open("u.wal")?
         let id3 = e3.start(definition("waiter", [signal_step("wait", "go")]), "x", 0)?
         assert !e3.signal_expiring(id3, "d1", "go", "p", 0)?
-        let x3 = e3.execution(id3) ?? e3.execs[0].clone()
+        let x3 = e3.execution(id3) ?? e3.executions()[0].clone()
         assert x3.pending_signals("go") == 0
         assert e3.signal_with_id(id3, "d1", "go", "p")?
         assert e3.advance(id3, 999999, { call => ok_handler(call) })? is .Completed
@@ -2570,7 +2570,7 @@ test "deadline overflow saturates and saturated deadline still deduplicates" {
         let now = U64_MAX - 10
         let id = e.start_keyed("k", def, "x", now)?
         assert id > 0
-        let x = e.execution(id) ?? e.execs[0].clone()
+        let x = e.execution(id) ?? e.executions()[0].clone()
         assert x.deadline_at_ms == U64_MAX
         assert e.start_keyed("k", def, "x", now)? == id
         let reopened = Engine.open("w.wal")?
@@ -2601,13 +2601,13 @@ test "deadline overflow saturates and saturated deadline still deduplicates" {
         let e3 = Engine.open_with_jitter("u.wal", U64_MAX, U64_MAX, true)?
         let id3 = e3.start(definition("flaky", [activity_step("go", "", 5)]), "x", 0)?
         assert e3.advance(id3, 100, { _call => .Err("boom") })? is .WaitingRetry
-        let x3 = e3.execution(id3) ?? e3.execs[0].clone()
+        let x3 = e3.execution(id3) ?? e3.executions()[0].clone()
         assert x3.next_wake() is .Some(U64_MAX)
         // A snapshot whose def_deadline disagrees with deadline_at is
         // rejected.
         let e4 = Engine.open("t.wal")?
         let id4 = e4.start(def, "x", 0)?
-        let x4 = e4.execution(id4) ?? e4.execs[0].clone()
+        let x4 = e4.execution(id4) ?? e4.executions()[0].clone()
         let fields = snap_fields(e4, x4)
         fields[12] = "999999"
         let header: Vec<str> = ["H", "1000", "60000", "0"]
@@ -2649,7 +2649,7 @@ test "budget one never overshoots a pair and timer behind activity progresses" {
         let s3 = e.tick_budget(0, { call => calls.push(call.step.clone()); .Ok("done") }, 1)?
         assert s3.completed == 1
         assert s3.deferred == 1
-        let tx = e.execution(t) ?? e.execs[0].clone()
+        let tx = e.execution(t) ?? e.executions()[0].clone()
         assert tx.status_at(0) is .Completed
         // The activity still needs a budget of 2 for its pair.
         assert e.advance_budget(a, 0, { call => calls.push(call.step.clone()); .Ok("done") }, 2)? is .Running
@@ -2710,7 +2710,7 @@ test "terminal retention is bounded and resumable and active are exempt" {
             let id = e.start_keyed("k-${i}", def, "fake-frag-r4", 0)?
             assert e.advance(id, 0, { call => ok_handler(call) })? is .Completed
             if i == 0 {
-                let x0 = e.execution(id) ?? e.execs[0].clone()
+                let x0 = e.execution(id) ?? e.executions()[0].clone()
                 first_uid = x0.uid.clone()
             }
             i = i + 1
@@ -2733,7 +2733,7 @@ test "terminal retention is bounded and resumable and active are exempt" {
         // its idempotency keys cannot collide with the pruned run.
         let fresh = e.start_keyed("k-0", def, "fake-frag-r4", 0)?
         assert fresh > newest
-        let fx = e.execution(fresh) ?? e.execs[0].clone()
+        let fx = e.execution(fresh) ?? e.executions()[0].clone()
         assert fx.uid != first_uid
         // The parked compensation still resumes after all that.
         assert e.resume_compensation(parked, 0, { _call => .Ok("refunded") })? is .Compensated
@@ -2809,5 +2809,240 @@ test "stale engine compaction race is fenced and leaves log unchanged" {
         let reopened = Engine.open_with("w.wal", 0, 0)?
         assert reopened.executions().len() == 2
         assert reopened.start_keyed("k-2", def, "fake-frag-r4-race", 0)? == id2
+    }
+}
+
+// ---------- perf r5: indexes, history buckets, append journal ----------
+
+test "history buckets stay exact across many active executions" {
+    provide { std.sys.MemFs } {
+        // Total retained history passes MAX_HISTORY_PER_EXECUTION
+        // while every execution is far below it: note() must not
+        // scan or drop another execution's events.
+        let e = Engine.open_with("", 0, 0)?
+        let def = definition("waiter", [signal_step("wait", "go")])
+        let n: u64 = 1100
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let id = e.start_keyed("w-${i}", def, "in", 0)?
+            assert e.signal(id, "go", "p1")?
+            assert e.signal(id, "go", "p2")?
+            assert e.signal(id, "go", "p3")?
+            i = i + 1
+        }
+        assert e.event_count() == n * 4
+        assert e.retained_event_count() == n * 4
+        // First, middle and last buckets: exact seqs and kinds.
+        for probe in [1u64, 550, 1100] {
+            let hist = e.history_of(probe)
+            assert hist.len() == 4
+            assert hist[0].seq == (probe - 1) * 4 + 1
+            assert hist[0].kind == "started"
+            assert hist[3].seq == (probe - 1) * 4 + 4
+            assert hist[3].kind == "signal_received"
+            assert hist[3].execution_id == probe
+        }
+        assert e.history_of(999999).is_empty()
+        assert e.execution(999999) is .None
+    }
+}
+
+test "single execution history cap keeps exact newest window" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("", 1000, 1000)?
+        let id = e.start(definition("retry", [
+            activity_step("a", "", 100000),
+        ]), "in", 0)?
+        let i: u64 = 0
+        loop {
+            if i >= 3000 { break }
+            let _ = e.advance(id, i * 1000, { _call => .Err("boom") })?
+            i = i + 1
+        }
+        // started + 2 events per attempt; retained is the newest cap.
+        assert e.event_count() == 6001
+        assert e.retained_event_count() == MAX_HISTORY_PER_EXECUTION
+        let hist = e.history_of(id)
+        assert hist.len() == MAX_HISTORY_PER_EXECUTION
+        assert hist[0].seq == 6001 - MAX_HISTORY_PER_EXECUTION + 1
+        assert hist[hist.len() - 1].seq == 6001
+        let j: u64 = 1
+        loop {
+            if j >= hist.len() { break }
+            assert hist[j].seq == hist[j - 1].seq + 1
+            j = j + 1
+        }
+        // Compaction + replay preserve exactly the same window.
+        assert e.compact()?
+        std.sys.write_text("w.wal", e.log)?
+        let reopened = Engine.open_with("w.wal", 1000, 1000)?
+        let hist2 = reopened.history_of(id)
+        assert hist2.len() == hist.len()
+        assert hist2[0].seq == hist[0].seq
+        assert hist2[hist2.len() - 1].seq == hist[hist.len() - 1].seq
+        assert reopened.retained_event_count() == MAX_HISTORY_PER_EXECUTION
+        assert reopened.event_count() == 6001
+    }
+}
+
+test "append journal rolls back settle prune and heap exactly" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("", 0, 0)?
+        let def = definition("one", [activity_step("go", "", 1)])
+        let i: u64 = 0
+        loop {
+            if i >= MAX_TERMINAL_RETAINED { break }
+            let id = e.start_keyed("k-${i}", def, "in", 0)?
+            assert e.advance(id, 0, { call => ok_handler(call) })? is .Completed
+            i = i + 1
+        }
+        // Target ready to settle: budget stops after attempt+outcome,
+        // before the settle record.
+        let target = e.start_keyed("target", def, "in", 0)?
+        let _ = e.advance_budget(target, 0, { call => ok_handler(call) }, 2)?
+        let events_before = e.event_count()
+        let retained_before = e.retained_event_count()
+        let hist_before = e.history_of(1).len()
+        assert hist_before == 4
+        // White-box: apply the settle record under a journal (it
+        // settles the target and prunes execution 1), then roll back
+        // as a failed durable append would.
+        let fields: Vec<str> = ["E", "${target}", escape("done:go")]
+        let journal = e.capture_journal(fields)
+        e.journaling = true
+        e.journal_pruned = Vec.new<PrunedExec>()
+        e.journal_heap_pushed = Vec.new<SettleEntry>()
+        e.journal_heap_popped = Vec.new<SettleEntry>()
+        assert e.apply(fields)
+        e.journaling = false
+        assert e.execution(1) is .None
+        assert e.executions().len() == MAX_TERMINAL_RETAINED
+        e.rollback_append(journal)
+        // Victim, target, counts and history are all restored.
+        assert e.execution(1) is .Some(_)
+        assert e.history_of(1).len() == hist_before
+        assert e.executions().len() == MAX_TERMINAL_RETAINED + 1
+        assert e.event_count() == events_before
+        assert e.retained_event_count() == retained_before
+        let tx = e.execution(target) ?? e.executions()[0].clone()
+        assert !tx.is_terminal()
+        // The real settle now prunes execution 1 exactly once: the
+        // heap entry restored by rollback is the one consumed.
+        assert e.advance(target, 0, { call => ok_handler(call) })? is .Completed
+        assert e.execution(1) is .None
+        assert e.execution(2) is .Some(_)
+        assert e.executions().len() == MAX_TERMINAL_RETAINED
+        assert e.stats().terminal == MAX_TERMINAL_RETAINED
+        assert e.start_keyed("k-1", def, "in", 0)? == 2
+    }
+}
+
+test "indexes stay exact after pruning and slot compaction" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open_with("", 0, 0)?
+        let def = definition("one", [activity_step("go", "", 1)])
+        let n: u64 = 3000
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let id = e.start_keyed("k-${i}", def, "in", 0)?
+            assert e.advance(id, 0, { call => ok_handler(call) })? is .Completed
+            i = i + 1
+        }
+        // Tombstones dominated and were compacted away en route;
+        // retained window is exactly the newest cap, in order.
+        assert e.executions().len() == MAX_TERMINAL_RETAINED
+        assert e.stats().terminal == MAX_TERMINAL_RETAINED
+        assert e.retained_event_count() == MAX_TERMINAL_RETAINED * 4
+        let oldest_retained = n - MAX_TERMINAL_RETAINED + 1
+        assert e.execution(oldest_retained - 1) is .None
+        assert e.history_of(oldest_retained - 1).is_empty()
+        let execs = e.executions()
+        assert execs[0].id == oldest_retained
+        assert execs[execs.len() - 1].id == n
+        assert e.history_of(oldest_retained).len() == 4
+        assert e.history_of(n).len() == 4
+        // Key index: retained dedupes/conflicts, pruned starts fresh.
+        assert e.start_keyed("k-${n - 1}", def, "in", 0)? == n
+        assert e.start_keyed("k-${n - 1}", def, "other", 0)? == 0
+        let fresh = e.start_keyed("k-0", def, "in", 0)?
+        assert fresh == n + 1
+    }
+}
+
+test "diverged append rolls back target execution and history" {
+    provide { std.sys.MemFs } {
+        let e1 = Engine.open_with("w.wal", 0, 0)?
+        let def = definition("one", [activity_step("go", "", 3)])
+        let id = e1.start_keyed("k-1", def, "in", 0)?
+        let e2 = Engine.open_with("w.wal", 0, 0)?
+        // First writer moves the log; the stale engine's attempt
+        // append must fail and leave its target/history untouched.
+        assert e1.signal(id, "go", "p")?
+        let events_before = e2.event_count()
+        let blocked = try {
+            let _ = e2.advance(id, 0, { call => ok_handler(call) })?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert blocked
+        assert e2.is_diverged()
+        assert e2.is_poisoned()
+        assert e2.event_count() == events_before
+        assert e2.history_of(id).len() == 1
+        let x = e2.execution(id) ?? e2.executions()[0].clone()
+        assert x.attempts_of("go") == 0
+        assert !x.is_terminal()
+        // Disk log is exactly the first writer's.
+        let reopened = Engine.open_with("w.wal", 0, 0)?
+        assert reopened.event_count() == events_before + 1
+    }
+}
+
+test "audit failed advance append rolls the clamped clock back" {
+    provide { std.sys.MemFs } {
+        let e1 = Engine.open("w.wal")?
+        let id = e1.start(definition("job", [activity_step("go", "", 1)]), "x", 1000)?
+        assert e1.last_now_ms() == 1000
+        // A second writer advances the log; e1's next append is
+        // fenced and fails. The far-future observation must not
+        // stick in e1's clamped clock.
+        let e2 = Engine.open("w.wal")?
+        let _ = e2.start(definition("other", [activity_step("go", "", 1)]), "y", 2000)?
+        let blocked = try {
+            let _ = e1.advance(id, 999999999, { call => ok_handler(call) })?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert blocked
+        assert e1.last_now_ms() == 1000
+    }
+}
+
+test "audit keyed dedupe with max attempts zero" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("w.wal")?
+        // Struct-literal step with 0 budgets (documented as 1).
+        let raw = definition("raw", [StepDef {
+            name: "go", kind: .Activity, compensate: "",
+            max_attempts: 0, comp_max_attempts: 0,
+            timer_ms: 0, signal: "", timeout_ms: 0, signal_timeout_ms: 0,
+        }])
+        let id = e.start_keyed("k1", raw, "x", 1000)?
+        assert id > 0
+        // Retry with the identical raw definition deduplicates...
+        assert e.start_keyed("k1", raw, "x", 2000)? == id
+        // ...and so does the normalized spelling (activity_step 1).
+        let normalized = definition("raw", [activity_step("go", "", 1)])
+        assert e.start_keyed("k1", normalized, "x", 3000)? == id
+        assert e.executions().len() == 1
+        // The single attempt budget is honored.
+        assert e.advance(id, 4000, { call => ok_handler(call) })? is .Completed
+        // Dedupe still holds after reopen.
+        let reopened = Engine.open("w.wal")?
+        assert reopened.start_keyed("k1", raw, "x", 5000)? == id
     }
 }

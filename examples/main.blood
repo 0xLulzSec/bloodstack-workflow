@@ -40,7 +40,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.M
     let done = reopened.advance(id, now + 60000, { call =>
         if call.step == "ship" { .Ok("shipped") } else { .Err("unexpected re-run of ${call.step}") }
     })?
-    let exec = reopened.execution(id) ?? reopened.execs[0].clone()
+    let exec = reopened.execution(id) ?? reopened.executions()[0].clone()
     std.sys.Stdio.write_out("order completed=${done is .Completed} output=${exec.output} events=${reopened.history_of(id).len()}\n")?
 
     // A failing charge exhausts its retries and compensates the reservation.
@@ -50,6 +50,6 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.M
     let bad = reopened.start_keyed("order-43", order_definition(), "sku-9", later)?
     let _ = reopened.advance(bad, later, { call => charge_handler(call) })?
     let settled = reopened.advance(bad, later + 100, { call => charge_handler(call) })?
-    let bad_exec = reopened.execution(bad) ?? reopened.execs[0].clone()
+    let bad_exec = reopened.execution(bad) ?? reopened.executions()[0].clone()
     std.sys.Stdio.write_out("failing order compensated=${settled is .Compensated} undone=${std.text.join(bad_exec.compensated_steps(), ",")} error=${bad_exec.error}\n")?
 }

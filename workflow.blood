@@ -44,8 +44,15 @@ namespace bloodstack_workflow
 // of an earlier record (same inode, timestamps possibly restored), which
 // would only surface as mid-log corruption on the next reopen, after new
 // events had been acknowledged on top of it; the fence therefore reads
-// and compares the whole log, so an append costs O(log size) and
-// compaction is what bounds that cost. A second engine opened on the same file
+// and compares the whole log, so a durable append costs O(log size)
+// and compaction is what bounds that cost. The rest of the append
+// path is indexed in memory (see Engine): find/note/dedupe/prune and
+// the append rollback are O(1) amortized in executions and retained
+// events, with no full-state clone or history scan per append. Signal
+// state is indexed the same way (see SignalState): a consumed-signal
+// dedupe tombstone is never rescanned or recloned per delivery,
+// consumption, expiry or status check, however many expire/redeliver
+// cycles an execution has seen. A second engine opened on the same file
 // is therefore a snapshot whose writes fail explicitly (and poison it)
 // once the first writer has appended, instead of silently overwriting
 // events, duplicating ids, or re-running completed steps. Reopen to
@@ -419,6 +426,35 @@ struct SignalMsg {
     expires_at_ms: u64
 }
 
+// Per-execution signal state, held in Engine.sig_states parallel to
+// the execution slots instead of inside Execution: consumed signals
+// with a delivery id are retained forever as dedupe tombstones, so an
+// expire/redeliver cycle grows this list without bound, and keeping
+// it inside Execution made every find/save/journal clone and every
+// signal scan O(tombstones) -- quadratic over the cycle (API4:
+// unrestricted resource consumption by a signal producer). Here
+// delivery-id dedupe is a map lookup, pending is a counter, and the
+// per-name FIFO queues hold only pending signal indexes (bounded by
+// MAX_PENDING_SIGNALS), so delivery, consumption, expiry and status
+// are O(1) amortized in retained tombstones. Never persisted as
+// indexes: replay rebuilds them, snapshot records carry the same
+// signal list as before, so WAL bytes are unchanged.
+struct SignalState {
+    msgs: Vec<SignalMsg>
+    pending: u64
+    by_id: Map<str, u64>
+    queues: Map<str, Vec<u64>>
+}
+
+fn empty_signal_state() -> SignalState {
+    SignalState {
+        msgs: Vec.new<SignalMsg>(),
+        pending: 0,
+        by_id: Map.new<str, u64>(),
+        queues: Map.new<str, Vec<u64>>(),
+    }
+}
+
 // Execution state codes (the Status enum is derived from these plus the
 // current step and wake times).
 const ST_RUNNING: u64 = 0
@@ -476,7 +512,12 @@ pub struct Execution {
     timer_fire_at_ms: u64
     signal_wait_scheduled: bool
     signal_deadline_at_ms: u64
-    signals: Vec<SignalMsg>
+    // Pending signal count per name (bounded by MAX_PENDING_SIGNALS
+    // entries), so pending_signals/status_at are O(1) on a cloned
+    // Execution without carrying the tombstone list. Maintained by
+    // the G/C/V apply paths and snapshot replay; the full signal
+    // state lives in Engine.sig_states.
+    pending_by_name: Map<str, u64>
     // History seq of the settle event (E/D), 0 while not terminal.
     // Orders terminal-retention pruning by settle time, not creation
     // time, so an old execution that only just settled is retained.
@@ -569,11 +610,7 @@ pub fn Execution.compensated_steps(e: Execution) -> Vec<str> {
 }
 
 pub fn Execution.pending_signals(e: Execution, signal: str) -> u64 {
-    let n: u64 = 0
-    for s in e.signals {
-        if s.name == signal && !s.consumed { n = n + 1 }
-    }
-    n
+    e.pending_by_name.lookup(signal) ?? 0
 }
 
 // Earliest time at which `advance` could make progress again (a
@@ -609,11 +646,119 @@ pub fn Execution.next_wake_ms(e: Execution) -> u64 {
     e.next_wake() ?? 0
 }
 
+// One execution removed by terminal-retention pruning during a
+// journaled append, kept so a failed durable append can roll the
+// prune back exactly (position, retained history and indexes).
+priv struct PrunedExec {
+    pos: u64
+    exec: Execution
+    bucket: Vec<Event>
+    head: u64
+    sig: SignalState
+    // False only for a snapshot execution created and pruned by the
+    // same append: rollback must not resurrect it.
+    existed_before: bool
+}
+
+// Everything one append's apply can mutate, captured cheaply before
+// it runs: scalars, the single target execution (apply touches at
+// most one existing execution; start/snapshot append a new one at
+// the end) and its history bucket length/head. Pruned victims are
+// journaled separately in Engine.journal_pruned. This replaces
+// cloning every execution and every retained event per append.
+// Min-heap entry for terminal-retention pruning, ordered by
+// (settled_seq, id): the victim is always the oldest settled
+// non-resumable terminal execution, without scanning live state.
+@derive(Copy)
+priv struct SettleEntry {
+    seq: u64
+    id: u64
+}
+
+priv struct AppendJournal {
+    next_id: u64
+    header_written: bool
+    base_backoff_ms: u64
+    max_backoff_ms: u64
+    jitter: bool
+    last_now_ms: u64
+    durable_now_ms: u64
+    next_history_seq: u64
+    retained_events: u64
+    terminal_retained: u64
+    newest_hist_seq: u64
+    newest_hist_exec: u64
+    execs_len: u64
+    live_execs: u64
+    tombstones: u64
+    target_id: u64
+    target_exec: Option<Execution>
+    bucket_len: u64
+    bucket_head: u64
+}
+
 pub struct Engine {
     path: str
     log: str
-    execs: Vec<Execution>
-    history: Vec<Event>
+    // Execution slots in insertion order; a pruned execution leaves
+    // a None tombstone so no other execution's index position ever
+    // shifts. Tombstones are compacted away amortized (after a
+    // durable append, never inside an open journal).
+    execs: Vec<Option<Execution>>
+    live_execs: u64
+    tombstones: u64
+    // In-memory indexes (never persisted; rebuilt by replay, so the
+    // WAL format is unchanged). exec_index maps execution id to its
+    // position in execs; key_index/uid_index map a retained
+    // execution's non-empty key / uid to its id. Retained history is
+    // bucketed per execution, parallel to execs: hist_buckets[pos]
+    // holds that execution's events with the first hist_heads[pos]
+    // already dropped past MAX_HISTORY_PER_EXECUTION (the head is
+    // compacted away amortized, after the append that crossed the
+    // threshold is durable). Together these keep find/save/note and
+    // the append rollback O(1) amortized in the number of executions
+    // and retained events instead of cloning or scanning all of them
+    // per append; the fence below still compares the whole on-disk
+    // log per append (O(log size), bounded by compaction) because
+    // that is what catches a same-length in-place edit.
+    exec_index: Map<u64, u64>
+    key_index: Map<str, u64>
+    uid_index: Map<str, u64>
+    hist_buckets: Vec<Vec<Event>>
+    hist_heads: Vec<u64>
+    // Signal state per execution slot, parallel to execs (tombstone
+    // slots hold an empty state). See SignalState.
+    sig_states: Vec<SignalState>
+    retained_events: u64
+    // Non-resumable terminal executions currently retained; pruning
+    // only scans for a victim once this passes MAX_TERMINAL_RETAINED.
+    terminal_retained: u64
+    // Newest history event (seq, execution), for tick rotation
+    // recovery on open without scanning retained history.
+    newest_hist_seq: u64
+    newest_hist_exec: u64
+    // Append rollback journal: while journaling, pruning records its
+    // victims here instead of dropping them.
+    journaling: bool
+    journal_pruned: Vec<PrunedExec>
+    // Id of an execution created by the journaled append (start or
+    // snapshot), 0 when the append targets an existing execution.
+    journal_new_id: u64
+    // The one signal mutation a journaled append can make (a G adds
+    // one message, a C/V flips one to consumed), recorded so rollback
+    // undoes exactly it instead of cloning the tombstone list.
+    // journal_sig_kind: 0 none, 1 added, 2 consumed-flip.
+    journal_sig_kind: u64
+    journal_sig_idx: u64
+    journal_sig_name: str
+    journal_sig_delivery_id: str
+    // Min-heap of counted-terminal executions by (settled_seq, id),
+    // with lazy deletion of stale entries (resumed/pruned/rolled
+    // back). Journaled heap pushes/pops are recorded so rollback
+    // restores the exact entry multiset.
+    settle_heap: Vec<SettleEntry>
+    journal_heap_pushed: Vec<SettleEntry>
+    journal_heap_popped: Vec<SettleEntry>
     next_id: u64
     base_backoff_ms: u64
     max_backoff_ms: u64
@@ -894,8 +1039,29 @@ priv fn Engine.open_full(path: str, base_backoff_ms: u64, max_backoff_ms: u64, j
     let e = Engine {
         path: path.clone(),
         log: "",
-        execs: Vec.new<Execution>(),
-        history: Vec.new<Event>(),
+        execs: Vec.new<Option<Execution>>(),
+        live_execs: 0,
+        tombstones: 0,
+        exec_index: Map.new<u64, u64>(),
+        key_index: Map.new<str, u64>(),
+        uid_index: Map.new<str, u64>(),
+        hist_buckets: Vec.new<Vec<Event>>(),
+        hist_heads: Vec.new<u64>(),
+        sig_states: Vec.new<SignalState>(),
+        retained_events: 0,
+        terminal_retained: 0,
+        newest_hist_seq: 0,
+        newest_hist_exec: 0,
+        journaling: false,
+        journal_pruned: Vec.new<PrunedExec>(),
+        journal_new_id: 0,
+        journal_sig_kind: 0,
+        journal_sig_idx: 0,
+        journal_sig_name: "",
+        journal_sig_delivery_id: "",
+        settle_heap: Vec.new<SettleEntry>(),
+        journal_heap_pushed: Vec.new<SettleEntry>(),
+        journal_heap_popped: Vec.new<SettleEntry>(),
         next_id: 1,
         base_backoff_ms: base_backoff_ms,
         max_backoff_ms: max_backoff_ms,
@@ -1071,13 +1237,10 @@ priv fn Engine.replay_from_disk(mut e: Engine) -> u64 needs { std.sys.Fs } {
     // Tick rotation resumes after the execution that produced the
     // newest history event, so reopening between ticks cannot hand
     // the whole budget back to the same first execution every time.
-    let newest_seq: u64 = 0
-    for ev in e.history {
-        if ev.seq > newest_seq {
-            newest_seq = ev.seq
-            e.tick_after_id = ev.execution_id
-        }
+    if e.newest_hist_seq > 0 {
+        e.tick_after_id = e.newest_hist_exec
     }
+    e.compact_slots()
     0
 }
 
@@ -1128,12 +1291,25 @@ fn truncate_log(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoErro
     if !ok || !closed { fail std.sys.io(.Other { code: 5 }, path) }
 }
 
+// True when a terminal execution counts against
+// MAX_TERMINAL_RETAINED (settled, with no parked compensation to
+// resume). Maintained as a counter on every transition so pruning
+// never scans just to discover it has nothing to do.
+fn counted_terminal(x: Execution) -> bool {
+    x.is_terminal() && !compensation_resumable(x)
+}
+
 priv fn Engine.find_index(e: Engine, id: u64) -> Option<u64> {
-    let i: u64 = 0
-    loop {
-        if i >= e.execs.len() { break }
-        if e.execs[i].id == id { return .Some(i) }
-        i = i + 1
+    let idx = e.exec_index.lookup(id)
+    if idx is .None { return .None }
+    let i = idx ?? 0
+    // Defensive: a stale index entry must never alias another
+    // execution or a pruned tombstone. Indexes are maintained on
+    // push/prune/rollback/slot-compaction, so this only fires if
+    // that invariant is ever broken.
+    if i >= e.execs.len() { return .None }
+    if e.execs[i] is .Some(x) {
+        if x.id == id { return .Some(i) }
     }
     .None
 }
@@ -1141,43 +1317,297 @@ priv fn Engine.find_index(e: Engine, id: u64) -> Option<u64> {
 priv fn Engine.find(e: Engine, id: u64) -> Option<Execution> {
     let idx = e.find_index(id)
     if idx is .None { return .None }
-    .Some(e.execs[idx ?? 0].clone())
+    e.execs[idx ?? 0].clone()
+}
+
+// Unreachable fallback for callers that already checked find()
+// returned Some; keeps those sites total without a dummy slot.
+fn dummy_execution() -> Execution {
+    blank_execution(0, "", "", "", "", "", 0, 0, 0, Vec.new<StepDef>())
+}
+
+fn settle_before(a: SettleEntry, b: SettleEntry) -> bool {
+    a.seq < b.seq || (a.seq == b.seq && a.id < b.id)
+}
+
+priv fn Engine.heap_push(mut e: Engine, move entry: SettleEntry) {
+    if e.journaling {
+        e.journal_heap_pushed.push(entry)
+    }
+    e.settle_heap.push(move entry)
+    let i = e.settle_heap.len() - 1
+    loop {
+        if i == 0 { break }
+        let parent = (i - 1) / 2
+        if !settle_before(e.settle_heap[i], e.settle_heap[parent]) { break }
+        let tmp = e.settle_heap[i]
+        e.settle_heap[i] = e.settle_heap[parent]
+        e.settle_heap[parent] = tmp
+        i = parent
+    }
+}
+
+priv fn Engine.heap_sift_down(mut e: Engine, from: u64) {
+    let i = from
+    loop {
+        let left = i * 2 + 1
+        let right = left + 1
+        let smallest = i
+        if left < e.settle_heap.len()
+            && settle_before(e.settle_heap[left], e.settle_heap[smallest]) {
+            smallest = left
+        }
+        if right < e.settle_heap.len()
+            && settle_before(e.settle_heap[right], e.settle_heap[smallest]) {
+            smallest = right
+        }
+        if smallest == i { break }
+        let tmp = e.settle_heap[i]
+        e.settle_heap[i] = e.settle_heap[smallest]
+        e.settle_heap[smallest] = tmp
+        i = smallest
+    }
+}
+
+// Pop the oldest settled entry, or None when the heap is empty.
+// Stale entries (resumed, pruned or rolled-back executions) are
+// the caller's to skip; journaled pops are recorded for rollback.
+priv fn Engine.heap_pop(mut e: Engine) -> Option<SettleEntry> {
+    if e.settle_heap.is_empty() { return .None }
+    let top = e.settle_heap[0]
+    let last = try {
+        e.settle_heap.remove(e.settle_heap.len() - 1)?
+    } catch {
+        std.NotFound { .. } => top
+    }
+    if !e.settle_heap.is_empty() {
+        e.settle_heap[0] = last
+        e.heap_sift_down(0)
+    }
+    if e.journaling {
+        e.journal_heap_popped.push(top)
+    }
+    std.Option.Some(top)
+}
+
+// Remove one matching heap entry (rollback of a journaled push).
+// Failure-path only, so a linear scan is fine.
+priv fn Engine.heap_remove_one(mut e: Engine, entry: SettleEntry) {
+    let i: u64 = 0
+    loop {
+        if i >= e.settle_heap.len() { return }
+        if e.settle_heap[i].seq == entry.seq && e.settle_heap[i].id == entry.id {
+            let last = try {
+                e.settle_heap.remove(e.settle_heap.len() - 1)?
+            } catch {
+                std.NotFound { .. } => entry
+            }
+            if i < e.settle_heap.len() {
+                e.settle_heap[i] = last
+                e.heap_sift_down(i)
+                // The replacement may also need to rise.
+                let j = i
+                loop {
+                    if j == 0 { break }
+                    let parent = (j - 1) / 2
+                    if !settle_before(e.settle_heap[j], e.settle_heap[parent]) { break }
+                    let tmp = e.settle_heap[j]
+                    e.settle_heap[j] = e.settle_heap[parent]
+                    e.settle_heap[parent] = tmp
+                    j = parent
+                }
+            }
+            return
+        }
+        i = i + 1
+    }
+}
+
+// Register a newly created execution (start or snapshot) in its
+// slot, empty history bucket and every index. Callers have already
+// rejected a duplicate id/key/uid through the indexes.
+priv fn Engine.push_exec(mut e: Engine, move exec: Execution) {
+    let pos = e.execs.len()
+    e.exec_index.insert(exec.id, pos)
+    e.uid_index.insert(exec.uid.clone(), exec.id)
+    if !exec.key.is_empty() {
+        e.key_index.insert(exec.key.clone(), exec.id)
+    }
+    if counted_terminal(exec) {
+        e.terminal_retained = e.terminal_retained + 1
+        e.heap_push(SettleEntry { seq: exec.settled_seq, id: exec.id })
+    }
+    e.live_execs = e.live_execs + 1
+    e.execs.push(std.Option.Some(move exec))
+    e.hist_buckets.push(Vec.new<Event>())
+    e.hist_heads.push(0)
+    e.sig_states.push(empty_signal_state())
 }
 
 priv fn Engine.save(mut e: Engine, exec: Execution) {
     let idx = e.find_index(exec.id)
-    if idx is .Some(i) { e.execs[i] = exec.clone() }
+    if idx is .Some(i) {
+        let was = if e.execs[i] is .Some(old) {
+            counted_terminal(old)
+        } else { false }
+        let now_counted = counted_terminal(exec)
+        if now_counted && !was {
+            e.terminal_retained = e.terminal_retained + 1
+            e.heap_push(SettleEntry { seq: exec.settled_seq, id: exec.id })
+        } else if was && !now_counted && e.terminal_retained > 0 {
+            e.terminal_retained = e.terminal_retained - 1
+        }
+        e.execs[i] = std.Option.Some(exec.clone())
+    }
+}
+
+// ---------- signal state helpers ----------
+// All queue operations touch only pending indexes for one name
+// (bounded by MAX_PENDING_SIGNALS); tombstones are reached only
+// through the by_id map or at compaction/replay, which write/read
+// every retained signal by construction.
+
+priv fn Engine.sig_queue(e: Engine, pos: u64, name: str) -> Vec<u64> {
+    e.sig_states[pos].queues.lookup(name) ?? Vec.new<u64>()
+}
+
+priv fn Engine.sig_queue_push(mut e: Engine, pos: u64, name: str, idx: u64) {
+    let q = e.sig_queue(pos, name)
+    q.push(idx)
+    e.sig_states[pos].queues.insert(name.clone(), q)
+}
+
+priv fn Engine.sig_queue_remove(mut e: Engine, pos: u64, name: str, idx: u64) {
+    let q = e.sig_queue(pos, name)
+    let kept = Vec.new<u64>()
+    for v in q {
+        if v != idx { kept.push(v) }
+    }
+    e.sig_states[pos].queues.insert(name.clone(), kept)
+}
+
+// Rollback of a consumed-flip: the index re-enters its name queue in
+// arrival (index) order.
+priv fn Engine.sig_queue_reinsert(mut e: Engine, pos: u64, name: str, idx: u64) {
+    let q = e.sig_queue(pos, name)
+    let kept = Vec.new<u64>()
+    let done = false
+    for v in q {
+        if !done && idx < v { kept.push(idx); done = true }
+        kept.push(v)
+    }
+    if !done { kept.push(idx) }
+    e.sig_states[pos].queues.insert(name.clone(), kept)
+}
+
+priv fn Engine.journal_sig(mut e: Engine, kind: u64, idx: u64, name: str, delivery_id: str) {
+    if e.journaling {
+        e.journal_sig_kind = kind
+        e.journal_sig_idx = idx
+        e.journal_sig_name = name.clone()
+        e.journal_sig_delivery_id = delivery_id.clone()
+    }
+}
+
+// Flip one pending signal to consumed in the side state (the caller
+// mirrors the pending_by_name decrement on its Execution clone and
+// saves it). Validation happens before this is called, so a rejected
+// record never mutates signal state.
+priv fn Engine.sig_consume(mut e: Engine, pos: u64, idx: u64) {
+    let msg = e.sig_states[pos].msgs[idx].clone()
+    msg.consumed = true
+    e.sig_states[pos].msgs[idx] = msg.clone()
+    e.sig_states[pos].pending = e.sig_states[pos].pending - 1
+    e.sig_queue_remove(pos, msg.name, idx)
+    e.journal_sig(2, idx, msg.name, msg.delivery_id)
+}
+
+fn pending_inc(mut x: Execution, name: str) {
+    let n = x.pending_by_name.lookup(name) ?? 0
+    x.pending_by_name.insert(name.clone(), n + 1)
+}
+
+fn pending_dec(mut x: Execution, name: str) {
+    let n = x.pending_by_name.lookup(name) ?? 0
+    if n <= 1 {
+        let _ = x.pending_by_name.remove(name)
+    } else {
+        x.pending_by_name.insert(name.clone(), n - 1)
+    }
+}
+
+// Drop tombstone slots once they dominate, rebuilding positions and
+// exec_index in one pass. Amortized O(1) per prune; never run while
+// an append journal is open (journal positions must stay valid), so
+// callers invoke it after a durable append or after replay.
+priv fn Engine.compact_slots(mut e: Engine) {
+    if e.journaling { return }
+    if e.tombstones < 1024 || e.tombstones <= e.live_execs { return }
+    let slots = Vec.new<Option<Execution>>()
+    let buckets = Vec.new<Vec<Event>>()
+    let heads = Vec.new<u64>()
+    let sigs = Vec.new<SignalState>()
+    let i: u64 = 0
+    loop {
+        if i >= e.execs.len() { break }
+        if e.execs[i] is .Some(x) {
+            e.exec_index.insert(x.id, slots.len())
+            slots.push(std.Option.Some(x.clone()))
+            buckets.push(e.hist_buckets[i].clone())
+            heads.push(e.hist_heads[i])
+            sigs.push(e.sig_states[i].clone())
+        }
+        i = i + 1
+    }
+    e.execs = slots
+    e.hist_buckets = buckets
+    e.hist_heads = heads
+    e.sig_states = sigs
+    e.tombstones = 0
 }
 
 priv fn Engine.note(mut e: Engine, execution_id: u64, kind: str, detail: str) {
-    e.history.push(Event {
-        seq: e.next_history_seq,
+    let seq = e.next_history_seq
+    e.next_history_seq = saturating_add(e.next_history_seq, 1)
+    if seq > e.newest_hist_seq {
+        e.newest_hist_seq = seq
+        e.newest_hist_exec = execution_id
+    }
+    let idx = e.find_index(execution_id)
+    if idx is .None { return }
+    let pos = idx ?? 0
+    e.hist_buckets[pos].push(Event {
+        seq: seq,
         execution_id: execution_id,
         kind: kind.clone(),
         detail: detail.clone(),
     })
-    e.next_history_seq = saturating_add(e.next_history_seq, 1)
+    e.retained_events = e.retained_events + 1
     // Retained history is capped per execution: drop this execution's
-    // oldest retained event once it exceeds the cap. The seq counter
-    // keeps counting, so event_count and the gap in retained seqs
-    // both show what was pruned.
-    if e.history.len() > MAX_HISTORY_PER_EXECUTION {
-        let mine: u64 = 0
-        for ev in e.history {
-            if ev.execution_id == execution_id { mine = mine + 1 }
-        }
-        if mine > MAX_HISTORY_PER_EXECUTION {
-            let kept = Vec.new<Event>()
-            let dropped = false
-            for ev in e.history {
-                if !dropped && ev.execution_id == execution_id {
-                    dropped = true
-                } else {
-                    kept.push(ev.clone())
-                }
-            }
-            e.history = kept
-        }
+    // oldest retained event once it exceeds the cap by advancing the
+    // bucket head (O(1); the dropped prefix is sliced away amortized
+    // by compact_bucket after the append is durable, or immediately
+    // during replay). The seq counter keeps counting, so event_count
+    // and the gap in retained seqs both show what was pruned.
+    if e.hist_buckets[pos].len() - e.hist_heads[pos] > MAX_HISTORY_PER_EXECUTION {
+        e.hist_heads[pos] = e.hist_heads[pos] + 1
+        e.retained_events = e.retained_events - 1
+    }
+    if !e.journaling {
+        e.compact_bucket(pos)
+    }
+}
+
+// Slice a bucket's dropped prefix away once it is large enough that
+// the copy is amortized O(1) per dropped event. Never run while an
+// append journal is open: rollback restores bucket length/head
+// exactly, which a slice would invalidate.
+priv fn Engine.compact_bucket(mut e: Engine, pos: u64) {
+    if pos >= e.hist_buckets.len() { return }
+    let head = e.hist_heads[pos]
+    if head >= 8192 {
+        e.hist_buckets[pos] = e.hist_buckets[pos].slice(head, e.hist_buckets[pos].len())
+        e.hist_heads[pos] = 0
     }
 }
 
@@ -1201,39 +1631,161 @@ priv fn Engine.append(mut e: Engine, fields: Vec<str>) -> bool needs { std.sys.F
     e.append_inner(fields)?
 }
 
+fn Engine.capture_journal(e: Engine, fields: Vec<str>) -> AppendJournal {
+    let target_id = if fields.len() >= 2 { num_ok(fields[1]) ?? 0 } else { 0 }
+    let pos = e.find_index(target_id)
+    let target_exec: Option<Execution> = if pos is .Some(i) {
+        e.execs[i].clone()
+    } else { .None }
+    AppendJournal {
+        next_id: e.next_id,
+        header_written: e.header_written,
+        base_backoff_ms: e.base_backoff_ms,
+        max_backoff_ms: e.max_backoff_ms,
+        jitter: e.jitter,
+        last_now_ms: e.last_now_ms,
+        durable_now_ms: e.durable_now_ms,
+        next_history_seq: e.next_history_seq,
+        retained_events: e.retained_events,
+        terminal_retained: e.terminal_retained,
+        newest_hist_seq: e.newest_hist_seq,
+        newest_hist_exec: e.newest_hist_exec,
+        execs_len: e.execs.len(),
+        live_execs: e.live_execs,
+        tombstones: e.tombstones,
+        target_id: target_id,
+        target_exec: target_exec,
+        bucket_len: if pos is .Some(i) { e.hist_buckets[i].len() } else { 0 },
+        bucket_head: if pos is .Some(i) { e.hist_heads[i] } else { 0 },
+    }
+}
+
+// Undo one append's apply exactly: drop a newly pushed execution,
+// restore pruned victims into their tombstone slots (restoring
+// indexes), restore the target execution and its bucket
+// length/head, undo journaled heap pushes/pops, then the scalars.
+// Bucket/slot compaction never runs while journaling, so positions
+// and length/head restore are exact.
+fn Engine.rollback_append(mut e: Engine, j: AppendJournal) {
+    loop {
+        if e.execs.len() <= j.execs_len { break }
+        let pos = e.execs.len() - 1
+        if e.execs[pos] is .Some(x) {
+            let _ = e.exec_index.remove(x.id)
+            let _ = e.uid_index.remove(x.uid)
+            if !x.key.is_empty() {
+                let _ = e.key_index.remove(x.key)
+            }
+        }
+        e.execs.truncate(pos)
+        e.hist_buckets.truncate(pos)
+        e.hist_heads.truncate(pos)
+        e.sig_states.truncate(pos)
+    }
+    for v in e.journal_pruned {
+        if !v.existed_before { continue }
+        if v.pos < e.execs.len() {
+            e.execs[v.pos] = std.Option.Some(v.exec.clone())
+            e.hist_buckets[v.pos] = v.bucket.clone()
+            e.hist_heads[v.pos] = v.head
+            e.sig_states[v.pos] = v.sig.clone()
+            e.exec_index.insert(v.exec.id, v.pos)
+            e.uid_index.insert(v.exec.uid.clone(), v.exec.id)
+            if !v.exec.key.is_empty() {
+                e.key_index.insert(v.exec.key.clone(), v.exec.id)
+            }
+        }
+    }
+    e.journal_pruned = Vec.new<PrunedExec>()
+    // Heap: remove entries this append pushed, restore entries it
+    // popped (stale-entry skips included), restoring the multiset.
+    for entry in e.journal_heap_pushed {
+        e.heap_remove_one(entry)
+    }
+    e.journal_heap_pushed = Vec.new<SettleEntry>()
+    for entry in e.journal_heap_popped {
+        e.heap_push(entry)
+    }
+    e.journal_heap_popped = Vec.new<SettleEntry>()
+    if j.target_exec is .Some(saved) {
+        let pos = e.find_index(j.target_id)
+        if pos is .Some(i) {
+            // Undo the append's one signal mutation first (the
+            // target's pending_by_name is restored with saved below).
+            if e.journal_sig_kind == 1 {
+                e.sig_queue_remove(i, e.journal_sig_name, e.journal_sig_idx)
+                if !e.journal_sig_delivery_id.is_empty() {
+                    let _ = e.sig_states[i].by_id.remove(e.journal_sig_delivery_id)
+                }
+                e.sig_states[i].msgs.truncate(e.journal_sig_idx)
+                e.sig_states[i].pending = e.sig_states[i].pending - 1
+            } else if e.journal_sig_kind == 2 {
+                let msg = e.sig_states[i].msgs[e.journal_sig_idx].clone()
+                msg.consumed = false
+                e.sig_states[i].msgs[e.journal_sig_idx] = msg
+                e.sig_states[i].pending = e.sig_states[i].pending + 1
+                e.sig_queue_reinsert(i, e.journal_sig_name, e.journal_sig_idx)
+            }
+            e.execs[i] = std.Option.Some(saved.clone())
+            e.hist_buckets[i].truncate(j.bucket_len)
+            e.hist_heads[i] = j.bucket_head
+        }
+    }
+    e.journal_sig_kind = 0
+    e.journal_sig_idx = 0
+    e.journal_sig_name = ""
+    e.journal_sig_delivery_id = ""
+    e.next_id = j.next_id
+    e.header_written = j.header_written
+    e.base_backoff_ms = j.base_backoff_ms
+    e.max_backoff_ms = j.max_backoff_ms
+    e.jitter = j.jitter
+    e.last_now_ms = j.last_now_ms
+    e.durable_now_ms = j.durable_now_ms
+    e.next_history_seq = j.next_history_seq
+    e.retained_events = j.retained_events
+    e.terminal_retained = j.terminal_retained
+    e.newest_hist_seq = j.newest_hist_seq
+    e.newest_hist_exec = j.newest_hist_exec
+    e.live_execs = j.live_execs
+    e.tombstones = j.tombstones
+}
+
 priv fn Engine.append_inner(mut e: Engine, fields: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if e.poisoned { fail std.sys.io(.Other { code: 5 }, e.path) }
     let next_seq = e.seq + 1
     let digest = record_digest(next_seq, e.head, fields)
     let line = record_v2(next_seq, e.head, fields)
-    let saved_execs = e.execs.clone()
-    let saved_history = e.history.clone()
-    let saved_next_id = e.next_id
-    let saved_header = e.header_written
-    let saved_base = e.base_backoff_ms
-    let saved_max = e.max_backoff_ms
-    let saved_jitter = e.jitter
-    let saved_last_now = e.last_now_ms
-    let saved_durable_now = e.durable_now_ms
-    let saved_next_history_seq = e.next_history_seq
-    if !e.apply(fields) {
-        e.execs = saved_execs
-        e.history = saved_history
-        e.next_id = saved_next_id
-        e.header_written = saved_header
-        e.base_backoff_ms = saved_base
-        e.max_backoff_ms = saved_max
-        e.jitter = saved_jitter
-        e.last_now_ms = saved_last_now
-        e.durable_now_ms = saved_durable_now
-        e.next_history_seq = saved_next_history_seq
+    let journal = e.capture_journal(fields)
+    e.journaling = true
+    e.journal_sig_kind = 0
+    e.journal_sig_idx = 0
+    e.journal_sig_name = ""
+    e.journal_sig_delivery_id = ""
+    e.journal_pruned = Vec.new<PrunedExec>()
+    e.journal_heap_pushed = Vec.new<SettleEntry>()
+    e.journal_heap_popped = Vec.new<SettleEntry>()
+    e.journal_new_id = if fields.len() >= 1 && (fields[0] == "B" || fields[0] == "S") {
+        journal.target_id
+    } else { 0 }
+    let applied = e.apply(fields)
+    e.journaling = false
+    e.journal_new_id = 0
+    if !applied {
+        e.rollback_append(journal)
         return false
     }
     if e.path.is_empty() {
+        e.journal_pruned = Vec.new<PrunedExec>()
+        e.journal_heap_pushed = Vec.new<SettleEntry>()
+        e.journal_heap_popped = Vec.new<SettleEntry>()
         e.log.push(line)
         e.seq = next_seq
         e.head = digest
         e.seen_v2 = true
+        let pos = e.find_index(journal.target_id)
+        if pos is .Some(i) { e.compact_bucket(i) }
+        e.compact_slots()
         return true
     }
     // Durable append under the writer lock, with fencing and repair.
@@ -1261,22 +1813,19 @@ priv fn Engine.append_inner(mut e: Engine, fields: Vec<str>) -> bool needs { std
         }
     }
     if outcome == 0 {
+        e.journal_pruned = Vec.new<PrunedExec>()
+        e.journal_heap_pushed = Vec.new<SettleEntry>()
+        e.journal_heap_popped = Vec.new<SettleEntry>()
         e.log.push(line)
         e.seq = next_seq
         e.head = digest
         e.seen_v2 = true
+        let pos = e.find_index(journal.target_id)
+        if pos is .Some(i) { e.compact_bucket(i) }
+        e.compact_slots()
         return true
     }
-    e.execs = saved_execs
-    e.history = saved_history
-    e.next_id = saved_next_id
-    e.header_written = saved_header
-    e.base_backoff_ms = saved_base
-    e.max_backoff_ms = saved_max
-    e.jitter = saved_jitter
-    e.last_now_ms = saved_last_now
-    e.durable_now_ms = saved_durable_now
-    e.next_history_seq = saved_next_history_seq
+    e.rollback_append(journal)
     if outcome == 3 { e.diverged = true }
     if outcome >= 2 { e.poisoned = true }
     fail std.sys.io(.Other { code: 5 }, e.path)
@@ -1467,7 +2016,7 @@ fn blank_execution(id: u64, uid: str, definition: str, version: str, input: str,
         timer_fire_at_ms: 0,
         signal_wait_scheduled: false,
         signal_deadline_at_ms: 0,
-        signals: Vec.new<SignalMsg>(),
+        pending_by_name: Map.new<str, u64>(),
         settled_seq: 0,
     }
 }
@@ -1549,35 +2098,73 @@ fn compensation_resumable(x: Execution) -> bool {
 // apply order, so live state, replay and compaction snapshots all
 // retain exactly the same executions.
 priv fn Engine.prune_terminal(mut e: Engine) {
+    // Counter-gated, heap-ordered: nothing scans or shifts here.
+    // The victim is the oldest settled (settled_seq, tie lowest id)
+    // non-resumable terminal execution — deterministic in apply
+    // order, so live state, replay and compaction snapshots retain
+    // exactly the same executions. Removal tombstones the slot and
+    // drops its indexes/bucket in O(log n) for the heap pop.
     loop {
-        let retained: u64 = 0
-        let victim_id: u64 = 0
-        let victim_seq: u64 = 0
-        for x in e.execs {
-            if x.is_terminal() && !compensation_resumable(x) {
-                retained = retained + 1
-                if victim_id == 0 || x.settled_seq < victim_seq
-                    || (x.settled_seq == victim_seq && x.id < victim_id) {
-                    victim_id = x.id
-                    victim_seq = x.settled_seq
+        if e.terminal_retained <= MAX_TERMINAL_RETAINED { return }
+        let entry_opt = e.heap_pop()
+        if entry_opt is .None {
+            // Heap/counter drift must never prune a live obligation
+            // or spin: resync the counter by scan and stop.
+            let counted: u64 = 0
+            for slot in e.execs {
+                if slot is .Some(x) {
+                    if counted_terminal(x) { counted = counted + 1 }
                 }
             }
+            e.terminal_retained = counted
+            return
         }
-        if retained <= MAX_TERMINAL_RETAINED || victim_id == 0 { return }
-        let kept_execs = Vec.new<Execution>()
-        for x in e.execs {
-            if x.id != victim_id { kept_execs.push(x.clone()) }
+        let entry = entry_opt ?? SettleEntry { seq: 0, id: 0 }
+        let pos_opt = e.find_index(entry.id)
+        if pos_opt is .None { continue }
+        let pos = pos_opt ?? 0
+        let victim_opt = e.execs[pos].clone()
+        if victim_opt is .None { continue }
+        let victim = victim_opt ?? dummy_execution()
+        // Stale entry: resumed, re-settled with a newer seq, or no
+        // longer counted. The live entry (if any) is still queued.
+        if !counted_terminal(victim) || victim.settled_seq != entry.seq {
+            continue
         }
-        e.execs = kept_execs
-        let kept_history = Vec.new<Event>()
-        for ev in e.history {
-            if ev.execution_id != victim_id { kept_history.push(ev.clone()) }
+        e.execs[pos] = .None
+        let bucket = e.hist_buckets[pos].clone()
+        let head = e.hist_heads[pos]
+        e.hist_buckets[pos] = Vec.new<Event>()
+        e.hist_heads[pos] = 0
+        // Cloned only for the rollback journal; replay/non-journaled
+        // pruning just drops it.
+        let sig = if e.journaling {
+            e.sig_states[pos].clone()
+        } else { empty_signal_state() }
+        e.sig_states[pos] = empty_signal_state()
+        e.retained_events = e.retained_events - (bucket.len() - head)
+        e.terminal_retained = e.terminal_retained - 1
+        e.live_execs = e.live_execs - 1
+        e.tombstones = e.tombstones + 1
+        let _ = e.exec_index.remove(victim.id)
+        let _ = e.uid_index.remove(victim.uid)
+        if !victim.key.is_empty() {
+            let _ = e.key_index.remove(victim.key)
         }
-        e.history = kept_history
+        if e.journaling {
+            e.journal_pruned.push(PrunedExec {
+                pos: pos,
+                exec: victim,
+                bucket: bucket,
+                head: head,
+                sig: sig,
+                existed_before: entry.id != e.journal_new_id,
+            })
+        }
     }
 }
 
-priv fn Engine.apply(mut e: Engine, f: Vec<str>) -> bool {
+fn Engine.apply(mut e: Engine, f: Vec<str>) -> bool {
     let ok = e.apply_record(f)
     if ok && f.len() > 0 && (f[0] == "E" || f[0] == "D" || f[0] == "S") {
         e.prune_terminal()
@@ -1591,7 +2178,7 @@ priv fn Engine.apply_record(mut e: Engine, f: Vec<str>) -> bool {
     if op == "H" {
         // H base_backoff max_backoff jitter -- persisted engine config,
         // valid once, only before any execution exists.
-        if f.len() != 4 || e.header_written || !e.execs.is_empty() { return false }
+        if f.len() != 4 || e.header_written || e.live_execs > 0 { return false }
         let base = num_ok(f[1])
         let max = num_ok(f[2])
         let jit = bool_ok(f[3])
@@ -1679,10 +2266,8 @@ priv fn Engine.apply_record(mut e: Engine, f: Vec<str>) -> bool {
             if deadline_at != want { return false }
         }
         if e.find(id) is .Some(_) { return false }
-        for x in e.execs {
-            if x.uid == uid { return false }
-            if !key.is_empty() && x.key == key { return false }
-        }
+        if e.uid_index.contains(uid) { return false }
+        if !key.is_empty() && e.key_index.contains(key) { return false }
         let steps = Vec.new<StepDef>()
         let i: u64 = 0
         loop {
@@ -1698,7 +2283,7 @@ priv fn Engine.apply_record(mut e: Engine, f: Vec<str>) -> bool {
         }
         if steps_key_collision(steps) { return false }
         let def_deadline = def_deadline_opt ?? (if deadline_at > 0 { deadline_at - created } else { 0 })
-        e.execs.push(blank_execution(id, uid, def_name, version, input, key, created, deadline_at, def_deadline, steps))
+        e.push_exec(blank_execution(id, uid, def_name, version, input, key, created, deadline_at, def_deadline, steps))
         if id >= e.next_id { e.next_id = saturating_add(id, 1) }
         e.note_now(created)
         e.note(id, "started", "started ${def_name}")
@@ -1709,7 +2294,7 @@ priv fn Engine.apply_record(mut e: Engine, f: Vec<str>) -> bool {
     }
     let found = e.find(id)
     if found is .None { return false }
-    let x = found ?? e.execs[0].clone()
+    let x = found ?? dummy_execution()
     if op == "A" && (f.len() == 4 || f.len() == 5) {
         // Activity attempt started. A re-dispatch after a crash repeats
         // the same attempt number and does not count as a new attempt.
@@ -1748,22 +2333,19 @@ priv fn Engine.apply_record(mut e: Engine, f: Vec<str>) -> bool {
         if step.kind is .Activity && !x.in_flight { return false }
         if step.kind is .Timer && !x.timer_scheduled { return false }
         if step.kind is .Signal {
-            // Consume the oldest buffered signal with this name. The
-            // recorded output must be that payload; anything else is a
-            // forged/corrupt transition.
-            let hit = false
-            let kept = Vec.new<SignalMsg>()
-            for s in x.signals {
-                let msg = s.clone()
-                if !hit && !msg.consumed && msg.name == step.signal {
-                    if msg.payload != output { return false }
-                    msg.consumed = true
-                    hit = true
-                }
-                kept.push(msg)
-            }
-            if !hit { return false }
-            x.signals = kept
+            // Consume the oldest buffered signal with this name (the
+            // head of its pending queue). The recorded output must
+            // be that payload; anything else is a forged/corrupt
+            // transition. Validated before any mutation.
+            let pos_opt = e.find_index(id)
+            if pos_opt is .None { return false }
+            let pos = pos_opt ?? 0
+            let q = e.sig_queue(pos, step.signal)
+            if q.is_empty() { return false }
+            let idx = q[0]
+            if e.sig_states[pos].msgs[idx].payload != output { return false }
+            e.sig_consume(pos, idx)
+            pending_dec(mut x, step.signal)
         }
         x.outputs[i] = output.clone()
         x.output = output
@@ -1878,19 +2460,28 @@ priv fn Engine.apply_record(mut e: Engine, f: Vec<str>) -> bool {
         if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
         if payload.len() > MAX_SIGNAL_PAYLOAD_BYTES { return false }
         if delivery_id.len() > MAX_NAME_BYTES { return false }
-        let pending: u64 = 0
-        for s in x.signals {
-            if !s.consumed { pending = pending + 1 }
-            if !delivery_id.is_empty() && s.delivery_id == delivery_id { return false }
+        let pos_opt = e.find_index(id)
+        if pos_opt is .None { return false }
+        let pos = pos_opt ?? 0
+        if !delivery_id.is_empty() && e.sig_states[pos].by_id.contains(delivery_id) {
+            return false
         }
-        if pending >= MAX_PENDING_SIGNALS { return false }
-        x.signals.push(SignalMsg {
+        if e.sig_states[pos].pending >= MAX_PENDING_SIGNALS { return false }
+        let idx = e.sig_states[pos].msgs.len()
+        e.sig_states[pos].msgs.push(SignalMsg {
             name: name.clone(),
             payload: payload,
             consumed: false,
-            delivery_id: delivery_id,
+            delivery_id: delivery_id.clone(),
             expires_at_ms: expires ?? 0,
         })
+        if !delivery_id.is_empty() {
+            e.sig_states[pos].by_id.insert(delivery_id.clone(), idx)
+        }
+        e.sig_queue_push(pos, name, idx)
+        e.sig_states[pos].pending = e.sig_states[pos].pending + 1
+        e.journal_sig(1, idx, name, delivery_id)
+        pending_inc(mut x, name)
         e.save(x)
         e.note(id, "signal_received", "signal ${name} received")
         return true
@@ -1909,21 +2500,38 @@ priv fn Engine.apply_record(mut e: Engine, f: Vec<str>) -> bool {
         if expires is .None || (exact && (expires ?? 0) == 0) { return false }
         let payload = if exact { unescape(f[5]) } else { "" }
         if x.is_terminal() { return false }
-        let hit = false
-        let kept = Vec.new<SignalMsg>()
-        for s in x.signals {
-            let msg = s.clone()
-            if !hit && !msg.consumed && msg.name == name
-                && msg.delivery_id == delivery_id && msg.expires_at_ms > 0
-                && (!exact || (msg.expires_at_ms == (expires ?? 0)
-                    && msg.payload == payload)) {
-                msg.consumed = true
-                hit = true
+        let pos_opt = e.find_index(id)
+        if pos_opt is .None { return false }
+        let pos = pos_opt ?? 0
+        // Identified signals resolve through the dedupe map;
+        // anonymous ones scan only this name's pending queue
+        // (bounded by MAX_PENDING_SIGNALS), never the tombstones.
+        let hit_idx: Option<u64> = .None
+        if !delivery_id.is_empty() {
+            let at = e.sig_states[pos].by_id.lookup(delivery_id)
+            if at is .Some(idx) {
+                let msg = e.sig_states[pos].msgs[idx]
+                if !msg.consumed && msg.name == name
+                    && msg.expires_at_ms > 0
+                    && (!exact || (msg.expires_at_ms == (expires ?? 0)
+                        && msg.payload == payload)) {
+                    hit_idx = .Some(idx)
+                }
             }
-            kept.push(msg)
+        } else {
+            for idx in e.sig_queue(pos, name) {
+                if hit_idx is .Some(_) { break }
+                let msg = e.sig_states[pos].msgs[idx]
+                if msg.delivery_id.is_empty() && msg.expires_at_ms > 0
+                    && (!exact || (msg.expires_at_ms == (expires ?? 0)
+                        && msg.payload == payload)) {
+                    hit_idx = .Some(idx)
+                }
+            }
         }
-        if !hit { return false }
-        x.signals = kept
+        if hit_idx is .None { return false }
+        e.sig_consume(pos, hit_idx ?? 0)
+        pending_dec(mut x, name)
         e.save(x)
         e.note(id, "signal_expired", "signal ${name} expired")
         return true
@@ -2166,7 +2774,11 @@ fn snap_fields(e: Engine, x: Execution) -> Vec<str> {
     // Pending signals and consumed ones with a delivery id (dedupe
     // identity) are retained in arrival order.
     let kept_signals = Vec.new<SignalMsg>()
-    for s in x.signals {
+    let sig_pos = e.find_index(x.id)
+    let all_signals = if sig_pos is .Some(sp) {
+        e.sig_states[sp].msgs.clone()
+    } else { Vec.new<SignalMsg>() }
+    for s in all_signals {
         if !s.consumed || !s.delivery_id.is_empty() {
             kept_signals.push(s.clone())
         }
@@ -2206,10 +2818,8 @@ priv fn Engine.apply_snapshot(mut e: Engine, f: Vec<str>, id: u64) -> bool {
     let key = unescape(f[2])
     let uid = unescape(f[3])
     if uid.is_empty() || uid.contains(":") || key.len() > MAX_NAME_BYTES { return false }
-    for x in e.execs {
-        if x.uid == uid { return false }
-        if !key.is_empty() && x.key == key { return false }
-    }
+    if e.uid_index.contains(uid) { return false }
+    if !key.is_empty() && e.key_index.contains(key) { return false }
     let nums = Vec.new<u64>()
     let num_idx = [10u64, 11, 12, 13, 14, 18, 19, 23, 25, 27, 28]
     for at in num_idx {
@@ -2324,6 +2934,7 @@ priv fn Engine.apply_snapshot(mut e: Engine, f: Vec<str>, id: u64) -> bool {
     p = p + 1
     if (sig_n ?? 0) > (f.len() - p) / 5 { return false }
     if f.len() < p + 5 * (sig_n ?? 0) + 1 { return false }
+    let sigs = Vec.new<SignalMsg>()
     let m: u64 = 0
     loop {
         if m >= (sig_n ?? 0) { break }
@@ -2337,7 +2948,7 @@ priv fn Engine.apply_snapshot(mut e: Engine, f: Vec<str>, id: u64) -> bool {
         if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
         if payload.len() > MAX_SIGNAL_PAYLOAD_BYTES { return false }
         if delivery_id.len() > MAX_NAME_BYTES { return false }
-        x.signals.push(SignalMsg {
+        sigs.push(SignalMsg {
             name: name,
             payload: payload,
             consumed: consumed ?? false,
@@ -2389,6 +3000,21 @@ priv fn Engine.apply_snapshot(mut e: Engine, f: Vec<str>, id: u64) -> bool {
         })
         h = h + 1
     }
+    // Pending cap and delivery-id dedupe hold in snapshots too;
+    // pending_by_name is rebuilt here, the side indexes at install.
+    let sig_pending: u64 = 0
+    let seen_ids = std.Set.new<str>()
+    for s in sigs {
+        if !s.consumed {
+            sig_pending = sig_pending + 1
+            pending_inc(mut x, s.name)
+        }
+        if !s.delivery_id.is_empty() {
+            if seen_ids.contains(s.delivery_id) { return false }
+            let _ = seen_ids.insert(s.delivery_id.clone())
+        }
+    }
+    if sig_pending > MAX_PENDING_SIGNALS { return false }
     if !snapshot_state_ok(x) { return false }
     if x.is_terminal() { x.settled_seq = prev_seq }
     e.note_now(created)
@@ -2403,7 +3029,28 @@ priv fn Engine.apply_snapshot(mut e: Engine, f: Vec<str>, id: u64) -> bool {
         && x.signal_deadline_at_ms >= x.steps[x.current].signal_timeout_ms {
         e.note_now(x.signal_deadline_at_ms - x.steps[x.current].signal_timeout_ms)
     }
-    e.execs.push(x)
+    e.push_exec(move x)
+    // Install the signal side state + indexes (rebuilt, never
+    // persisted as indexes; the snapshot signal list is unchanged).
+    let sig_at = e.find_index(id) ?? 0
+    let st = empty_signal_state()
+    st.msgs = sigs.clone()
+    st.pending = sig_pending
+    let si: u64 = 0
+    loop {
+        if si >= sigs.len() { break }
+        let msg = sigs[si]
+        if !msg.delivery_id.is_empty() {
+            st.by_id.insert(msg.delivery_id.clone(), si)
+        }
+        if !msg.consumed {
+            let q = st.queues.lookup(msg.name) ?? Vec.new<u64>()
+            q.push(si)
+            st.queues.insert(msg.name.clone(), q)
+        }
+        si = si + 1
+    }
+    e.sig_states[sig_at] = st
     // Retained history is capped per execution, including snapshots
     // written before the cap existed: keep the most recent events.
     // The seq counter resumes past the newest event either way, so
@@ -2411,8 +3058,14 @@ priv fn Engine.apply_snapshot(mut e: Engine, f: Vec<str>, id: u64) -> bool {
     let keep_from = if events.len() > MAX_HISTORY_PER_EXECUTION {
         events.len() - MAX_HISTORY_PER_EXECUTION
     } else { 0 }
+    let pos = e.find_index(id) ?? 0
     for ev in events.slice(keep_from, events.len()) {
-        e.history.push(ev.clone())
+        e.hist_buckets[pos].push(ev.clone())
+        e.retained_events = e.retained_events + 1
+    }
+    if prev_seq > e.newest_hist_seq {
+        e.newest_hist_seq = prev_seq
+        e.newest_hist_exec = id
     }
     if prev_seq >= e.next_history_seq {
         e.next_history_seq = saturating_add(prev_seq, 1)
@@ -2497,17 +3150,8 @@ fn snapshot_state_ok(x: Execution) -> bool {
         }
         if hits != 1 { return false }
     }
-    // Pending cap and delivery-id dedupe hold in snapshots too.
-    let pending: u64 = 0
-    let seen_ids = std.Set.new<str>()
-    for s in x.signals {
-        if !s.consumed { pending = pending + 1 }
-        if !s.delivery_id.is_empty() {
-            if seen_ids.contains(s.delivery_id) { return false }
-            let _ = seen_ids.insert(s.delivery_id.clone())
-        }
-    }
-    if pending > MAX_PENDING_SIGNALS { return false }
+    // Pending cap / delivery-id dedupe are checked in
+    // apply_snapshot, where the parsed signal list lives.
     if x.state == ST_RUNNING {
         if compensated_count > 0 || !x.comp_order.is_empty() { return false }
         let t: u64 = 0
@@ -2574,11 +3218,13 @@ pub fn Engine.compact(mut e: Engine) -> bool needs { std.sys.Fs } fails { std.sy
     seq = seq + 1
     text.push(record_v2(seq, head, header))
     head = record_digest(seq, head, header)
-    for x in e.execs {
-        let fields = snap_fields(e, x)
-        seq = seq + 1
-        text.push(record_v2(seq, head, fields))
-        head = record_digest(seq, head, fields)
+    for slot in e.execs {
+        if slot is .Some(x) {
+            let fields = snap_fields(e, x)
+            seq = seq + 1
+            text.push(record_v2(seq, head, fields))
+            head = record_digest(seq, head, fields)
+        }
     }
     if e.path.is_empty() {
         e.log = text
@@ -2651,14 +3297,19 @@ priv fn Engine.compact_locked(mut e: Engine, text: str) -> u64 needs { std.sys.F
 // Heuristic for callers scheduling compaction: the log is large
 // relative to the live state it describes.
 pub fn Engine.should_compact(e: Engine) -> bool {
-    e.log.len() > 1048576 && e.history.len() > e.execs.len() * 16
+    e.log.len() > 1048576 && e.retained_events > e.live_execs * 16
 }
 
 // ---------- starting, signalling, cancelling ----------
 
-priv fn Engine.clamp_now(mut e: Engine, now_ms: u64) -> u64 {
-    if now_ms > e.last_now_ms { e.last_now_ms = now_ms }
-    e.last_now_ms
+// The clamped clock for an observation, WITHOUT mutating it: the
+// mutation happens only inside append's apply (note_now), under the
+// append journal, so a failed append rolls the clock back with
+// everything else. Mutating here first would leave last_now_ms in
+// the future after a failed append (the journal captures the
+// already-clamped value), poisoning every later schedule.
+priv fn Engine.clamped_now(e: Engine, now_ms: u64) -> u64 {
+    if now_ms > e.last_now_ms { now_ms } else { e.last_now_ms }
 }
 
 // Record a clock observation recovered from a durable record, so a
@@ -2691,12 +3342,29 @@ pub fn Engine.start(mut e: Engine, def: Definition, input: str, now_ms: u64) -> 
 // returning the unrelated execution. An empty key never deduplicates.
 pub fn Engine.start_keyed(mut e: Engine, key: str, def: Definition, input: str, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     if !def.is_valid() { return 0 }
+    // Normalize attempt budgets before dedupe/uid/persist: a StepDef
+    // built as a struct literal (or mutated) can carry max_attempts
+    // or comp_max_attempts of 0, documented as treated as 1. The
+    // stored plan already normalizes on apply, so comparing the raw
+    // 0 against the stored 1 made every keyed retry a false conflict
+    // (and minted a different uid for the same logical definition).
+    let def = def.clone()
+    let steps = Vec.new<StepDef>()
+    for s in def.steps {
+        let step = s.clone()
+        if step.max_attempts == 0 { step.max_attempts = 1 }
+        if step.comp_max_attempts == 0 { step.comp_max_attempts = 1 }
+        steps.push(step)
+    }
+    def.steps = steps
     if input.len() > MAX_INPUT_BYTES || key.len() > MAX_NAME_BYTES { return 0 }
     // Dedupe/conflict resolution observes no clock: a refused or
     // deduplicated start must not poison the clamped clock forward.
     if !key.is_empty() {
-        for x in e.execs {
-            if x.key == key {
+        let existing_id = e.key_index.lookup(key)
+        if existing_id is .Some(found_id) {
+            let found = e.find(found_id)
+            if found is .Some(x) {
                 if x.definition != def.name || x.definition_version != def.version { return 0 }
                 if x.def_deadline_ms != def.deadline_ms || x.input != input { return 0 }
                 if x.steps.len() != def.steps.len() { return 0 }
@@ -2779,24 +3447,23 @@ pub fn Engine.signal_expiring(mut e: Engine, id: u64, delivery_id: str, name: st
 priv fn Engine.signal_full(mut e: Engine, id: u64, delivery_id: str, name: str, payload: str, expires_at_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let found = e.find(id)
     if found is .None { return false }
-    let x = found ?? e.execs[0].clone()
+    let x = found ?? dummy_execution()
     if x.is_terminal() || x.state == ST_COMPENSATING { return false }
     if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
     if payload.len() > MAX_SIGNAL_PAYLOAD_BYTES { return false }
     if delivery_id.len() > MAX_NAME_BYTES { return false }
+    let pos_opt = e.find_index(id)
+    if pos_opt is .None { return false }
+    let pos = pos_opt ?? 0
     if !delivery_id.is_empty() {
-        for s in x.signals {
-            if s.delivery_id == delivery_id {
-                return s.name == name && s.payload == payload
-                    && s.expires_at_ms == expires_at_ms
-            }
+        let at = e.sig_states[pos].by_id.lookup(delivery_id)
+        if at is .Some(idx) {
+            let s = e.sig_states[pos].msgs[idx]
+            return s.name == name && s.payload == payload
+                && s.expires_at_ms == expires_at_ms
         }
     }
-    let pending: u64 = 0
-    for s in x.signals {
-        if !s.consumed { pending = pending + 1 }
-    }
-    if pending >= MAX_PENDING_SIGNALS { return false }
+    if e.sig_states[pos].pending >= MAX_PENDING_SIGNALS { return false }
     e.append(["G", "${id}", escape(name), escape(payload), escape(delivery_id), "${expires_at_ms}"])?
 }
 
@@ -2808,7 +3475,7 @@ priv fn Engine.signal_full(mut e: Engine, id: u64, delivery_id: str, name: str, 
 pub fn Engine.cancel(mut e: Engine, id: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let found = e.find(id)
     if found is .None { return false }
-    let x = found ?? e.execs[0].clone()
+    let x = found ?? dummy_execution()
     if x.state != ST_RUNNING || x.current >= x.steps.len() { return false }
     e.append(["U", "${id}", "cancel"])?
 }
@@ -2820,7 +3487,7 @@ pub fn Engine.cancel(mut e: Engine, id: u64) -> bool needs { std.sys.Fs } fails 
 pub fn Engine.resume_compensation(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCall) -> Result<str, str>) -> Status needs { std.sys.Fs } fails { std.sys.IoError } {
     let found = e.find(id)
     if found is .None { return .Unknown }
-    let x = found ?? e.execs[0].clone()
+    let x = found ?? dummy_execution()
     let any_exhausted = false
     for v in x.comp_exhausted {
         if v { any_exhausted = true }
@@ -2885,59 +3552,61 @@ pub fn Engine.advance(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCal
 // status returned when truncated is the real intermediate status,
 // never a false terminal/blocked claim.
 pub fn Engine.advance_budget(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCall) -> Result<str, str>, max_events: u64) -> Status needs { std.sys.Fs } fails { std.sys.IoError } {
-    let (status, observed) = e.advance_budget_inner(id, now_ms, handler, max_events)?
-    if observed && e.last_now_ms > e.durable_now_ms {
-        if !e.append(["N", "0", "${e.last_now_ms}"])? {
+    let (status, observed, observed_now) = e.advance_budget_inner(id, now_ms, handler, max_events)?
+    if observed && observed_now > e.durable_now_ms {
+        // Apply of the N record notes the clock inside the append
+        // journal: if this append fails, last_now_ms rolls back too.
+        if !e.append(["N", "0", "${observed_now}"])? {
             fail std.sys.io(.Other { code: 5 }, e.path)
         }
     }
     status
 }
 
-priv fn Engine.advance_budget_inner(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCall) -> Result<str, str>, max_events: u64) -> (Status, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Engine.advance_budget_inner(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCall) -> Result<str, str>, max_events: u64) -> (Status, bool, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     e.advance_truncated = false
     // Unknown, terminal and zero-budget advances do no work and must
     // not poison the clamped clock forward with an observed now.
     let entry = e.find(id)
-    if entry is .None { return (.Unknown, false) }
-    let entry_x = entry ?? e.execs[0].clone()
-    if entry_x.is_terminal() { return (entry_x.status_at(now_ms), false) }
+    if entry is .None { return (.Unknown, false, 0) }
+    let entry_x = entry ?? dummy_execution()
+    if entry_x.is_terminal() { return (entry_x.status_at(now_ms), false, 0) }
     if max_events == 0 {
         e.advance_truncated = true
-        return (entry_x.status_at(now_ms), false)
+        return (entry_x.status_at(now_ms), false, 0)
     }
-    let now = e.clamp_now(now_ms)
+    let now = e.clamped_now(now_ms)
     let spent: u64 = 0
     loop {
         let found = e.find(id)
-        if found is .None { return (.Unknown, true) }
-        let x = found ?? e.execs[0].clone()
-        if x.is_terminal() { return (x.status_at(now), true) }
+        if found is .None { return (.Unknown, true, now) }
+        let x = found ?? dummy_execution()
+        if x.is_terminal() { return (x.status_at(now), true, now) }
         if spent >= max_events {
             e.advance_truncated = true
-            return (x.status_at(now), true)
+            return (x.status_at(now), true, now)
         }
         if x.state == ST_RUNNING && x.current >= x.steps.len() {
             if !e.append(["E", "${id}", escape(x.output)])? {
-                return (x.status_at(now), true)
+                return (x.status_at(now), true, now)
             }
             spent = spent + 1
             continue
         }
         if x.state == ST_RUNNING && x.deadline_at_ms > 0 && now >= x.deadline_at_ms {
             if !e.append(["U", "${id}", "deadline"])? {
-                return (x.status_at(now), true)
+                return (x.status_at(now), true, now)
             }
             spent = spent + 1
             continue
         }
-        if x.retry_scheduled && x.retry_at_ms > now { return (x.status_at(now), true) }
+        if x.retry_scheduled && x.retry_at_ms > now { return (x.status_at(now), true, now) }
         if x.state == ST_COMPENSATING {
             let target_opt = next_comp_target(x)
             if target_opt is .None {
                 let code = settle_code(x)
                 if !e.append(["D", "${id}", "${code}", escape(x.error)])? {
-                    return (x.status_at(now), true)
+                    return (x.status_at(now), true, now)
                 }
                 spent = spent + 1
                 continue
@@ -2950,11 +3619,11 @@ priv fn Engine.advance_budget_inner(mut e: Engine, id: u64, now_ms: u64, handler
             // first work of a budget-of-1 advance.
             if spent + 2 > max_events {
                 e.advance_truncated = true
-                return (.Compensating, true)
+                return (.Compensating, true, now)
             }
             let attempt = if x.comp_in_flight { x.comp_attempts[target] } else { x.comp_attempts[target] + 1 }
             if !e.append(["Q", "${id}", "${target}", "${attempt}", "${now}"])? {
-                return (x.status_at(now), true)
+                return (x.status_at(now), true, now)
             }
             spent = spent + 1
             let result = handler(ActivityCall {
@@ -2977,26 +3646,26 @@ priv fn Engine.advance_budget_inner(mut e: Engine, id: u64, now_ms: u64, handler
                 .Ok(out) => {
                     if out.len() > MAX_OUTPUT_BYTES {
                         if !e.append(["Z", "${id}", "${target}", escape("compensation output exceeds limit"), "permanent"])? {
-                            return (.Compensating, true)
+                            return (.Compensating, true, now)
                         }
                     } else if !e.append(["K", "${id}", "${target}", escape(out)])? {
-                        return (.Compensating, true)
+                        return (.Compensating, true, now)
                     }
                     spent = spent + 1
                 }
                 .Err(msg) => {
                     if is_permanent(msg) {
                         if !e.append(["Z", "${id}", "${target}", escape(truncate_error(strip_permanent(msg))), "permanent"])? {
-                            return (.Compensating, true)
+                            return (.Compensating, true, now)
                         }
                     } else if attempt >= step.comp_max_attempts {
                         if !e.append(["Z", "${id}", "${target}", escape(truncate_error(msg)), "exhausted"])? {
-                            return (.Compensating, true)
+                            return (.Compensating, true, now)
                         }
                     } else {
                         let retry_at = saturating_add(now, e.retry_delay(x.uid, step.name, attempt))
                         if !e.append(["Y", "${id}", "${target}", escape(truncate_error(msg)), "${retry_at}"])? {
-                            return (.Compensating, true)
+                            return (.Compensating, true, now)
                         }
                     }
                     spent = spent + 1
@@ -3011,14 +3680,14 @@ priv fn Engine.advance_budget_inner(mut e: Engine, id: u64, now_ms: u64, handler
             if !x.timer_scheduled {
                 let fire_at = saturating_add(now, step.timer_ms)
                 if !e.append(["T", "${id}", "${idx}", "${fire_at}"])? {
-                    return (x.status_at(now), true)
+                    return (x.status_at(now), true, now)
                 }
                 spent = spent + 1
                 continue
             }
-            if x.timer_fire_at_ms > now { return (.WaitingTimer, true) }
+            if x.timer_fire_at_ms > now { return (.WaitingTimer, true, now) }
             if !e.append(["C", "${id}", "${idx}", escape(x.output)])? {
-                return (.WaitingTimer, true)
+                return (.WaitingTimer, true, now)
             }
             spent = spent + 1
             continue
@@ -3027,36 +3696,41 @@ priv fn Engine.advance_budget_inner(mut e: Engine, id: u64, now_ms: u64, handler
             // Expire stale buffered signals for this name first, so the
             // oldest live payload is the one consumed.
             let expired = Vec.new<SignalMsg>()
-            for s in x.signals {
-                if !s.consumed && s.name == step.signal
-                    && s.expires_at_ms > 0 && s.expires_at_ms <= now {
-                    expired.push(s.clone())
+            let sig_pos_opt = e.find_index(id)
+            let sig_pos = sig_pos_opt ?? 0
+            if sig_pos_opt is .Some(_) {
+                for qi in e.sig_queue(sig_pos, step.signal) {
+                    let s = e.sig_states[sig_pos].msgs[qi]
+                    if s.expires_at_ms > 0 && s.expires_at_ms <= now {
+                        expired.push(s.clone())
+                    }
                 }
             }
             let budget_hit = false
             for s in expired {
                 if spent >= max_events { budget_hit = true; break }
                 if !e.append(["V", "${id}", escape(s.name), escape(s.delivery_id), "${s.expires_at_ms}", escape(s.payload)])? {
-                    return (.WaitingSignal, true)
+                    return (.WaitingSignal, true, now)
                 }
                 spent = spent + 1
             }
             if budget_hit {
                 e.advance_truncated = true
-                return (.WaitingSignal, true)
+                return (.WaitingSignal, true, now)
             }
             if expired.len() > 0 { continue }
             let payload = ""
             let hit = false
-            for s in x.signals {
-                if !hit && !s.consumed && s.name == step.signal {
-                    payload = s.payload.clone()
+            if sig_pos_opt is .Some(_) {
+                let q = e.sig_queue(sig_pos, step.signal)
+                if !q.is_empty() {
+                    payload = e.sig_states[sig_pos].msgs[q[0]].payload.clone()
                     hit = true
                 }
             }
             if hit {
                 if !e.append(["C", "${id}", "${idx}", escape(payload)])? {
-                    return (.WaitingSignal, true)
+                    return (.WaitingSignal, true, now)
                 }
                 spent = spent + 1
                 continue
@@ -3065,7 +3739,7 @@ priv fn Engine.advance_budget_inner(mut e: Engine, id: u64, now_ms: u64, handler
                 if !x.signal_wait_scheduled {
                     let deadline = saturating_add(now, step.signal_timeout_ms)
                     if !e.append(["W", "${id}", "${idx}", "${deadline}"])? {
-                        return (.WaitingSignal, true)
+                        return (.WaitingSignal, true, now)
                     }
                     spent = spent + 1
                     continue
@@ -3073,23 +3747,23 @@ priv fn Engine.advance_budget_inner(mut e: Engine, id: u64, now_ms: u64, handler
                 if now >= x.signal_deadline_at_ms {
                     let err = "signal timeout: ${step.signal}"
                     if !e.append(["X", "${id}", "${idx}", escape(err), "signal_timeout"])? {
-                        return (.WaitingSignal, true)
+                        return (.WaitingSignal, true, now)
                     }
                     spent = spent + 1
                     continue
                 }
             }
-            return (.WaitingSignal, true)
+            return (.WaitingSignal, true, now)
         }
         // Activity step. Same atomic attempt+outcome pair guard as
         // compensation above.
         if spent + 2 > max_events {
             e.advance_truncated = true
-            return (x.status_at(now), true)
+            return (x.status_at(now), true, now)
         }
         let attempt = if x.in_flight { x.attempts[idx] } else { x.attempts[idx] + 1 }
         if !e.append(["A", "${id}", "${idx}", "${attempt}", "${now}"])? {
-            return (x.status_at(now), true)
+            return (x.status_at(now), true, now)
         }
         spent = spent + 1
         let call_input = if idx == 0 { x.input.clone() } else { x.output.clone() }
@@ -3108,26 +3782,26 @@ priv fn Engine.advance_budget_inner(mut e: Engine, id: u64, now_ms: u64, handler
             .Ok(out) => {
                 if out.len() > MAX_OUTPUT_BYTES {
                     if !e.append(["X", "${id}", "${idx}", escape("step output exceeds limit"), "permanent"])? {
-                        return (.Running, true)
+                        return (.Running, true, now)
                     }
                 } else if !e.append(["C", "${id}", "${idx}", escape(out)])? {
-                    return (.Running, true)
+                    return (.Running, true, now)
                 }
                 spent = spent + 1
             }
             .Err(msg) => {
                 if is_permanent(msg) {
                     if !e.append(["X", "${id}", "${idx}", escape(truncate_error(strip_permanent(msg))), "permanent"])? {
-                        return (.Running, true)
+                        return (.Running, true, now)
                     }
                 } else if attempt >= step.max_attempts {
                     if !e.append(["X", "${id}", "${idx}", escape(truncate_error(msg)), "exhausted"])? {
-                        return (.Running, true)
+                        return (.Running, true, now)
                     }
                 } else {
                     let retry_at = saturating_add(now, e.retry_delay(x.uid, step.name, attempt))
                     if !e.append(["F", "${id}", "${idx}", escape(truncate_error(msg)), "${retry_at}"])? {
-                        return (.Running, true)
+                        return (.Running, true, now)
                     }
                 }
                 spent = spent + 1
@@ -3163,8 +3837,10 @@ pub fn Engine.tick_budget(mut e: Engine, now_ms: u64, handler: (ActivityCall) ->
         cancelled: 0, partially_compensated: 0, blocked: 0, deferred: 0,
     }
     let ids = Vec.new<u64>()
-    for x in e.execs {
-        if !x.is_terminal() { ids.push(x.id) }
+    for slot in e.execs {
+        if slot is .Some(x) {
+            if !x.is_terminal() { ids.push(x.id) }
+        }
     }
     // Rotate: start after tick_after_id when it is still active.
     let start_at: u64 = 0
@@ -3232,14 +3908,18 @@ pub fn Engine.execution(e: Engine, id: u64) -> Option<Execution> {
 
 pub fn Engine.executions(e: Engine) -> Vec<Execution> {
     let out = Vec.new<Execution>()
-    for x in e.execs { out.push(x.clone()) }
+    for slot in e.execs {
+        if slot is .Some(x) { out.push(x.clone()) }
+    }
     out
 }
 
 pub fn Engine.active_count(e: Engine) -> u64 {
     let n: u64 = 0
-    for x in e.execs {
-        if !x.is_terminal() { n = n + 1 }
+    for slot in e.execs {
+        if slot is .Some(x) {
+            if !x.is_terminal() { n = n + 1 }
+        }
     }
     n
 }
@@ -3249,11 +3929,10 @@ pub fn Engine.active_count(e: Engine) -> u64 {
 // (their seqs are missing, so the truncation is visible); the same
 // retained history is rebuilt by replay and preserved by compaction.
 pub fn Engine.history_of(e: Engine, id: u64) -> Vec<Event> {
-    let out = Vec.new<Event>()
-    for ev in e.history {
-        if ev.execution_id == id { out.push(ev.clone()) }
-    }
-    out
+    let pos = e.find_index(id)
+    if pos is .None { return Vec.new<Event>() }
+    let i = pos ?? 0
+    e.hist_buckets[i].slice(e.hist_heads[i], e.hist_buckets[i].len())
 }
 
 // Total history events ever recorded, including pruned ones.
@@ -3264,7 +3943,7 @@ pub fn Engine.event_count(e: Engine) -> u64 {
 // History events currently retained across all executions (at most
 // MAX_HISTORY_PER_EXECUTION per execution).
 pub fn Engine.retained_event_count(e: Engine) -> u64 {
-    e.history.len()
+    e.retained_events
 }
 
 // Last acknowledged log sequence number (0 before the first record;
@@ -3296,9 +3975,9 @@ pub fn Engine.last_now_ms(e: Engine) -> u64 { e.last_now_ms }
 pub fn Engine.stats(e: Engine) -> EngineStats {
     let active = e.active_count()
     EngineStats {
-        executions: e.execs.len(),
+        executions: e.live_execs,
         active: active,
-        terminal: e.execs.len() - active,
+        terminal: e.live_execs - active,
         events: e.event_count(),
         log_bytes: e.log.len(),
         log_seq: e.seq,

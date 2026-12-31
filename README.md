@@ -48,6 +48,23 @@ No release tag exists yet for this package (local development version 0.1.0), so
 Dep { name: "bloodstack_workflow", source: .Path { path: "../bloodstack-workflow" }, caps: [] }
 ```
 
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-workflow` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-workflow"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-workflow/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 ## Quick start
 
 ```blood
@@ -311,8 +328,14 @@ engine's acknowledged prefix. A length + tail-head check would miss a
 same-length in-place edit of an earlier record (same inode,
 timestamps restorable), acknowledging new events on top of a tampered
 log that only fails at the next reopen; the fence therefore compares
-the whole file, so an append costs O(log size) and compaction is what
-bounds that cost. A
+the whole file, so a durable append costs O(log size) and compaction
+is what bounds that cost. Everything else on the append path is
+indexed in memory (execution id/key/uid maps, per-execution history
+buckets, an undo journal instead of a full-state clone, and a
+settle-order heap for terminal-retention pruning), so find, note,
+start dedupe and rollback are O(1) amortized in the number of
+executions and retained events; the indexes are rebuilt by replay
+and never persisted, so the WAL format is unchanged. A
 second engine on the same file is a snapshot whose writes fail
 explicitly once the first writer has appended (`is_diverged()` /
 `is_poisoned()`), instead of overwriting events or re-running steps;
@@ -358,7 +381,7 @@ failing order compensated=true undone=charge,reserve error=card declined
 blood test
 ```
 
-99 tests cover the happy path with output chaining, invalid definitions,
+106 tests cover the happy path with output chaining, invalid definitions,
 retry backoff timing, reverse-order saga compensation (including the
 failed/in-flight step itself), compensation retries, exhaustion,
 partial settlement and resume, independent compensation budgets,
