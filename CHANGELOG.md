@@ -7,6 +7,48 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Fixed
 
+- Differential-review r4: terminal executions are no longer retained
+  without bound — at most `MAX_TERMINAL_RETAINED` (1024)
+  non-resumable settled executions (most recently settled, with
+  history and keyed dedupe) are kept in memory, on replay and in
+  compaction snapshots, while active and resumable-compensation
+  executions are never pruned; a pruned key may start a fresh
+  execution with a new id/uid, and a forged record for a pruned
+  execution is rejected instead of resurrecting it. Event budgets
+  no longer overshoot: a budget of 1 records no attempt+outcome pair
+  (handler not called, truncation/deferral reported) instead of
+  running one pair as a minimum quantum, and `tick_budget` with one
+  event left defers pair-needing executions while still serving a
+  later single-event (timer/signal/settle) execution, preserving
+  compensation order under chunked budgets.
+
+- Differential-review r3 hardening: a clock observation that produced
+  no durable schedule (blocked on a signal, completing a timer,
+  budget-truncated, saturated signal deadline) is now persisted as a
+  clock record (`N`) before the advance returns, so restart plus
+  rollback cannot rewind below it; the single-writer fence compares
+  the whole on-disk log byte-for-byte, catching a same-length
+  in-place edit of an earlier record that length + tail-head fencing
+  missed (new events were acknowledged on top of the tampered log and
+  quarantined at the next reopen); retained history is capped at
+  `MAX_HISTORY_PER_EXECUTION` (4096) events per execution in memory,
+  replay and compaction snapshots, with `event_count()` still
+  counting pruned events; `tick_budget` rotates its serving order
+  across ticks and restarts so one budget-consuming execution cannot
+  starve the rest, and an attempt+outcome pair is never started with
+  only one event of budget left;
+  compensation attempts are no longer bound by the already-passed
+  workflow deadline that triggered the rollback (step timeout only);
+  signal expiry identifies the exact buffered signal (expiry +
+  payload in the `V` record), so expiring a stale anonymous signal no
+  longer expires a live anonymous one queued ahead of it, and an
+  explicit expiry of 0 is refused instead of silently meaning
+  never-expires; a saturated workflow deadline persists its
+  definition deadline explicitly, so keyed dedupe no longer conflicts
+  with itself, snapshot deadline fields are validated for saturating
+  consistency, snapshot history seq/detail are bounded, and jitter
+  hashing no longer overflows (traps) at large backoffs.
+
 - Differential-review hardening: trailing blank lines and
   invalid-UTF-8 (mid-character) torn tails now truncate like any torn
   record instead of bricking the log on the next append or making the
@@ -85,6 +127,20 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Changed
 
+- Breaking: `history_of` returns only the most recent
+  `MAX_HISTORY_PER_EXECUTION` (4096) events per execution (seqs show
+  the gap); `signal_expiring` with `expires_at_ms == 0` is refused;
+  `tick_budget` serving order rotates instead of always starting at
+  the first execution, and a single event of tick budget left after
+  serving others defers the rest; appends fence on a full-log
+  comparison, so append cost is O(log size) (compaction bounds it)
+  instead of O(1) tail reads; an advance that observes a new clock
+  may append a clock record even when blocked, so a stale second
+  writer's blocked advance now fails diverged instead of returning a
+  status. New record forms (`N`, exact-identity `V`, `R` with clock,
+  `B` with explicit definition deadline) replay on this version and
+  older forms still replay here, but logs containing the new forms
+  are not readable by older versions.
 - A compensation that exhausts its budget now settles
   `.PartiallyCompensated` with the original error preserved, instead of
   `.Failed` with the compensation error overwriting it.

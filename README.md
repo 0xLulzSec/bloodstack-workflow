@@ -42,10 +42,10 @@ former.
 
 ## Install
 
-Vendor the package and add it as a path dependency in `package.blood`, or:
+No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-workflow@v0.1.0 --name bloodstack_workflow
+```blood
+Dep { name: "bloodstack_workflow", source: .Path { path: "../bloodstack-workflow" }, caps: [] }
 ```
 
 ## Quick start
@@ -88,12 +88,15 @@ any epoch the caller chooses — epoch 0 included: a zero-duration timer or
 zero backoff at `now_ms = 0` is due immediately, not "unscheduled"). A
 `now_ms` earlier than one the engine has already seen is clamped to it,
 so clock regression never rewinds a schedule. The clamped clock is
-recovered on reopen from the durable records that promised a schedule
-(attempt dispatch times, timer/signal/retry schedules, compaction
-snapshots), so a restart plus clock rollback cannot rewind below them;
-calls that do no work — a deduplicated or conflicting keyed start, an
+durable: schedule records carry or imply it (attempt dispatch times,
+timer/signal/retry schedules, compaction snapshots), and an advance
+whose observation no schedule record captured — blocked on a signal,
+completing a timer, truncated by budget — appends a clock record
+before returning, so a restart plus clock rollback cannot rewind
+below any clock an advance actually observed. Calls that do no work —
+a deduplicated or conflicting keyed start, an
 unknown/terminal/zero-budget `advance`, a failed start append — do not
-move the clamped clock at all. Nothing runs in the
+move the clamped clock at all and write nothing. Nothing runs in the
 background — the caller drives progress with `advance`/`tick`, which
 makes timers, retry timing and tests fully deterministic. Use
 `next_wake()` (`Option<u64>`, so `.Some(0)` is distinct from no
@@ -131,7 +134,7 @@ step passes the previous output through unchanged.
 | `e.signal(id, name, payload) -> bool` | Deliver a signal (buffered durably, consumed FIFO). False if unknown/terminal. Does not advance. |
 | `e.cancel(id) -> bool` | Request cancellation; compensations run on the next `advance`. False if unknown/terminal/already compensating. |
 | `e.execution(id) -> Option<Execution>` / `e.executions()` | Inspect executions. |
-| `e.history_of(id) -> Vec<Event>` / `e.event_count()` | The execution's event history (`seq`, `kind`, `detail`), identical after replay. |
+| `e.history_of(id) -> Vec<Event>` / `e.event_count()` / `e.retained_event_count()` | Retained event history (`seq`, `kind`, `detail`): the most recent `MAX_HISTORY_PER_EXECUTION` (4096) events per execution, identical after replay. `event_count()` counts every event ever recorded, including pruned ones. |
 | `e.active_count()` | Non-terminal executions. |
 | `Engine.open_with_jitter(path, base, max, jitter)` | Like `open_with`, with deterministic retry jitter in `[0, delay/4]`. |
 | `definition_versioned(name, version, steps)` / `workflow_deadline(def, ms)` | Definition with a persisted version / whole-workflow deadline (passing it starts compensation). |
@@ -172,13 +175,19 @@ compensations ran), `pending_signals(name)`, `next_wake()` /
   `.PartiallyCompensated` — also when a completed step declared no
   compensation — with the original error and `compensation_error` kept
   separately, and `resume_compensation` re-arms the parked
-  compensations with a fresh budget. Otherwise the execution ends
+  compensations with a fresh budget (attempt numbering restarts, the
+  idempotency key does not: dedupe compensations on the key, never on
+  the attempt, so an ambiguous failure, a crash re-dispatch and a
+  resume all apply the side effect once). Otherwise the execution ends
   `.Compensated` (or `.Cancelled`; `.Failed` when there was nothing to
   compensate). Cancelling after the last step completed is refused.
   The handler sees compensations with `compensating=true`, `step` set to
   the compensation name, `original_step` and `step_output` identifying
   what is being undone; compensation outputs are kept
-  (`compensation_output(name)`).
+  (`compensation_output(name)`). A compensation attempt's
+  `deadline_ms` is bound only by the step timeout, never by the
+  workflow deadline, which may already have passed — it is what
+  triggered the rollback.
 - **Timers** are scheduled when first reached and persisted as an absolute
   fire time, so a restart neither loses nor extends them.
 - **Signals** may arrive before or after the waiting step is reached; they
@@ -186,11 +195,16 @@ compensations ran), `pending_signals(name)`, `next_wake()` /
   for other names stay buffered. `signal_with_id` deduplicates producer
   retries by delivery id (conflicting reuse — different name, payload
   or expiry — is refused), expiring signals
-  are skipped instead of consumed, and signals are refused while
+  are skipped instead of consumed (at or after `expires_at_ms`; one
+  millisecond before, they are still consumable; an explicit expiry
+  of 0 is refused rather than silently meaning never-expires, and
+  expiry identifies the exact buffered signal, anonymous ones
+  included), and signals are refused while
   compensating or terminal. Hard limits (`MAX_STEPS`, `MAX_NAME_BYTES`,
   `MAX_INPUT_BYTES`, `MAX_OUTPUT_BYTES`, `MAX_ERROR_BYTES`,
-  `MAX_SIGNAL_PAYLOAD_BYTES`, `MAX_PENDING_SIGNALS`) are enforced live
-  and on replay.
+  `MAX_SIGNAL_PAYLOAD_BYTES`, `MAX_PENDING_SIGNALS`,
+  `MAX_HISTORY_PER_EXECUTION`, `MAX_TERMINAL_RETAINED`) are enforced
+  live and on replay.
 - **Crash recovery.** Reopening replays the log: completed steps, consumed
   signals, scheduled timers, retry times, buffered signals and compensation
   progress are all restored, and the step plan itself is persisted in the
@@ -199,6 +213,31 @@ compensations ran), `pending_signals(name)`, `next_wake()` /
   and the same `idempotency_key` (`"<uid>:<step>"`, or
   `"<uid>:<step>:compensate"` for compensations) it would have carried on
   any retry.
+
+- **Budgets and fairness.** `advance_budget` records at most
+  `max_events` history events and never overshoots; an attempt and
+  its outcome are an atomic pair, never started with only one event
+  of budget left, so a budget of 1 records no pair at all (the
+  handler is not called, truncation is reported) while single-event
+  transitions (timer, signal, settle) still fit. `tick_budget`
+  shares its budget across executions in rotating order: each tick
+  starts after the execution the previous tick last served
+  (recovered on open from the newest history event), so one
+  execution consuming the whole budget cannot starve the rest tick
+  after tick, including across restarts between ticks; with one
+  event left, a pair-needing execution is deferred while a later
+  single-event execution is still served. Deferred executions are
+  counted in `TickStats.deferred`.
+- **Terminal retention.** At most `MAX_TERMINAL_RETAINED` (1024)
+  non-resumable settled executions are retained — the most recently
+  settled, with their history and keyed dedupe — in memory, on
+  replay and in compaction snapshots; older settled executions and
+  their retained history are pruned (`execution(id)` returns
+  `.None`, `history_of(id)` is empty, `stats()` counts retained
+  executions only, `event_count()` still counts every event).
+  Active executions and settled executions with a parked,
+  resumable compensation are never pruned. Reusing a pruned
+  execution's key starts a fresh execution with a new id and uid.
 
 ## How persistence works
 
@@ -216,7 +255,7 @@ reopened, rather than writing after a torn record):
 
 ```text
 H  <base_backoff> <max_backoff> <jitter>   persisted engine configuration
-B  <id> <key> <definition> <input> <now> <n> (<kind> <name> <compensate> <max> <timer> <signal> <comp_max> <timeout> <signal_timeout>)*n <uid> <deadline_at> <version>
+B  <id> <key> <definition> <input> <now> <n> (<kind> <name> <compensate> <max> <timer> <signal> <comp_max> <timeout> <signal_timeout>)*n <uid> <deadline_at> <version> <def_deadline>
 A  <id> <step> <attempt> <now>      activity attempt started
 C  <id> <step> <output>             step completed (activity/timer/signal)
 F  <id> <step> <error> <retry_at>   attempt failed, retry scheduled
@@ -224,13 +263,14 @@ X  <id> <step> <error> <reason>     step failed permanently, compensating
 T  <id> <step> <fire_at>            timer scheduled
 W  <id> <step> <deadline_at>        signal-wait deadline scheduled
 G  <id> <signal> <payload> <delivery_id> <expires_at>   signal received
-V  <id> <signal> <delivery_id>      buffered signal expired
+V  <id> <signal> <delivery_id> <expires_at> <payload>   buffered signal expired (exact signal)
 U  <id> <reason>                    cancel requested / deadline exceeded
 Q  <id> <step> <attempt> <now>      compensation attempt started
 K  <id> <step> <output>             compensation completed
 Y  <id> <step> <error> <retry_at>   compensation attempt failed, retry scheduled
 Z  <id> <step> <error> <reason>     compensation exhausted (parked for resume)
-R  <id>                             compensation resumed, fresh budget epoch
+R  <id> <now>                       compensation resumed, fresh budget epoch
+N  0 <now>                          durable clock observation (no history event)
 E  <id> <output>                    execution completed
 D  <id> <status_code> <error>       compensation settled
 S  <id> ...                         compaction snapshot (state + history)
@@ -266,8 +306,13 @@ does; a volatile layer such as `MemFs` cannot survive power loss.
 
 **Single writer.** `open`, every append and `compact` run under an
 exclusive advisory lock (sentinel `.<leaf>.lock` beside the log), and
-every append fences on the on-disk log still ending at this engine's
-acknowledged prefix (length + chain head, read from the tail only). A
+every append fences on the on-disk log being byte-for-byte this
+engine's acknowledged prefix. A length + tail-head check would miss a
+same-length in-place edit of an earlier record (same inode,
+timestamps restorable), acknowledging new events on top of a tampered
+log that only fails at the next reopen; the fence therefore compares
+the whole file, so an append costs O(log size) and compaction is what
+bounds that cost. A
 second engine on the same file is a snapshot whose writes fail
 explicitly once the first writer has appended (`is_diverged()` /
 `is_poisoned()`), instead of overwriting events or re-running steps;
@@ -275,11 +320,13 @@ reopen to take over after the previous writer stops or crashes.
 
 **Compaction.** `compact()` atomically and durably rewrites the log as
 the header plus one snapshot record per execution carrying full state
-and history (temp file mode `0600`, stable flush, rename, directory
+and retained history (at most `MAX_HISTORY_PER_EXECUTION` events per
+execution; temp file mode `0600`, stable flush, rename, directory
 flush); a crash mid-compaction leaves either the old or the new log,
-both valid, and appends chain from the snapshot head. Terminal
-executions are retained — keyed dedupe and history depend on them — so
-compaction bounds per-event overhead, not execution count. Payloads are
+both valid, and appends chain from the snapshot head. Only retained
+executions are snapshotted (active and resumable always, plus the
+most recently settled `MAX_TERMINAL_RETAINED` others), so compaction
+bounds execution count as well as per-event overhead. Payloads are
 stored plaintext in the log (mode `0600`); encrypt at rest outside the
 engine if inputs/outputs are sensitive. Steps run sequentially — there
 are no parallel branches — and handlers run synchronously inside
@@ -311,7 +358,7 @@ failing order compensated=true undone=charge,reserve error=card declined
 blood test
 ```
 
-85 tests cover the happy path with output chaining, invalid definitions,
+99 tests cover the happy path with output chaining, invalid definitions,
 retry backoff timing, reverse-order saga compensation (including the
 failed/in-flight step itself), compensation retries, exhaustion,
 partial settlement and resume, independent compensation budgets,
@@ -336,6 +383,24 @@ idempotency-key collision definitions,
 failed-append rollback, zero timer/backoff at epoch 0, saturating
 backoff/fire times, idempotency-key stability across retries, legacy
 start records, and history identity across replay and compaction.
+The r3 differential wave adds: clock observations without a schedule
+persisting across reopen (including saturated signal deadlines and
+forged clock records), same-length in-place tamper fencing on append
+and compact, the retained-history cap across snapshots, tick-budget
+rotation fairness across ticks and restarts (with the atomic
+attempt+outcome budget pair), a deduping compensation handler
+applying its side effect once across ambiguous failure, crash
+re-dispatch and resume, compensation deadlines independent of the
+passed workflow deadline, exact anonymous-signal expiry with its
+at-or-after boundary and zero-expiry refusal, and deadline overflow
+saturation with saturated-deadline keyed dedupe. The r4 wave adds:
+bounded terminal retention by settle order (active/resumable exempt,
+pruned-key restart with a fresh uid, forged records for pruned
+executions rejected, identical retained set across compaction and
+replay), budget-of-1 never overshooting an attempt+outcome pair
+(activity or compensation, handler not called) while a later
+single-event timer execution still progresses in the same tick, and
+stale-engine compaction fencing.
 Tested with Blood toolchain 0.0.28.
 
 ## License
