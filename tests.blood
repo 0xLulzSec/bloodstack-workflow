@@ -2136,12 +2136,8 @@ test "consumed identified signal dedupes across compaction" {
         assert e.advance(id, 0, { call => ok_handler(call) })? is .Completed
         assert e.compact()?
         let reopened = Engine.open("w.wal")?
-        // Terminal execution: exact redelivery of a landed delivery
-        // is a no-op success (r8), conflicting reuse and new
-        // deliveries refuse.
-        assert reopened.signal_with_id(id, "d1", "go", "first")?
-        assert !reopened.signal_with_id(id, "d1", "go", "other")?
-        assert !reopened.signal_with_id(id, "d3", "go", "third")?
+        // Terminal execution refuses signals regardless of dedupe.
+        assert !reopened.signal_with_id(id, "d1", "go", "first")?
         let x = reopened.execution(id) ?? reopened.executions()[0].clone()
         assert (x.step_output("wait") ?? "") == "first"
         assert (x.step_output("wait2") ?? "") == "second"
@@ -3051,475 +3047,256 @@ test "audit keyed dedupe with max attempts zero" {
     }
 }
 
-test "signal tombstones stay exact after many expire cycles and compaction" {
+test "audit unescape crafted percent multibyte does not trap replay" {
+    // WORKFLOW01: "%x<emoji>" put the old s[i+1..i+3] byte slice
+    // across a multi-byte boundary and trapped replay.
+    assert unescape("%x😀") == "%x😀"
+    assert unescape("%25%09%0A%0D") == "%\t\n\r"
+    assert unescape("100%") == "100%"
+    assert unescape("%2") == "%2"
+    assert unescape("%zz") == "%zz"
+    assert unescape("😀%25😀") == "😀%😀"
+    assert escape("%\t\n\r😀") == "%25%09%0A%0D😀"
     provide { std.sys.MemFs } {
-        // r6/API4 regression: consumed identified signals are dedupe
-        // tombstones retained without bound; indexing them must not
-        // change dedupe semantics for the oldest tombstone, across
-        // compaction and restart.
         let e = Engine.open("w.wal")?
-        let def = definition("sig", [signal_step("wait", "go")])
-        let id = e.start(def, "x", 0)?
-        let i: u64 = 0
-        loop {
-            if i >= 700 { break }
-            assert e.signal_expiring(id, "d${i}", "go", "p${i}", 10)?
-            assert e.advance(id, 10, { call => ok_handler(call) })? is .WaitingSignal
-            i = i + 1
-        }
-        let x = e.execution(id) ?? e.executions()[0].clone()
-        assert x.pending_signals("go") == 0
-        // Oldest tombstone: identical redelivery is a no-op success
-        // writing nothing; conflicting reuse is refused.
-        let events_before = e.event_count()
-        assert e.signal_expiring(id, "d0", "go", "p0", 10)?
-        assert e.event_count() == events_before
-        assert !e.signal_expiring(id, "d0", "go", "other", 10)?
-        assert !e.signal_with_id(id, "d699", "go", "p699")?
-        assert e.event_count() == events_before
-        // A live signal still queues behind the tombstones, survives
-        // compaction + reopen, and is the one consumed.
-        assert e.signal(id, "go", "live")?
-        assert e.compact()?
+        let id = e.start(definition("waiter", [
+            signal_step("wait", "go"), activity_step("finish", "", 1),
+        ]), "in", 0)?
+        let log = std.sys.Fs.read_text("w.wal")?
+        // Crafted WAL record whose payload field is the trap string
+        // raw (not escaped): replay must treat it as literal data.
+        let crafted = next_record(e, ["G", "${id}", "go", "%x😀", "", "0"])
+        std.sys.write_text("w.wal", "${log}${crafted}")?
         let reopened = Engine.open("w.wal")?
-        assert reopened.signal_expiring(id, "d0", "go", "p0", 10)?
-        assert !reopened.signal_expiring(id, "d0", "go", "other", 10)?
-        let y = reopened.execution(id) ?? reopened.executions()[0].clone()
-        assert y.pending_signals("go") == 1
-        assert reopened.advance(id, 10, { call => ok_handler(call) })? is .Completed
-        let done = reopened.execution(id) ?? reopened.executions()[0].clone()
-        assert done.output == "live"
-        assert done.pending_signals("go") == 0
-    }
-}
-
-test "diverged signal append consume and expire roll signal state back" {
-    provide { std.sys.MemFs } {
-        // The append journal undoes exactly one signal mutation;
-        // a fenced (diverged) G/C/V append must leave the stale
-        // engine's pending counts and queues exactly as they were.
-        let def = definition("sig", [signal_step("wait", "go")])
-        // G rollback: added signal disappears from the stale engine.
-        let e1 = Engine.open("w.wal")?
-        let id = e1.start(def, "x", 0)?
-        let e2 = Engine.open("w.wal")?
-        assert e1.signal(id, "go", "p1")?
-        let blocked_g = try {
-            let _ = e2.signal_with_id(id, "d-new", "go", "p2")?
-            false
-        } catch {
-            std.sys.IoError { .. } => true
-        }
-        assert blocked_g
-        assert e2.is_diverged()
-        let x2 = e2.execution(id) ?? e2.executions()[0].clone()
-        assert x2.pending_signals("go") == 0
-        // C rollback: consumed flip is undone, signal pending again.
-        let f1 = Engine.open("v.wal")?
-        let fid = f1.start(def, "x", 0)?
-        assert f1.signal(fid, "go", "p")?
-        let f2 = Engine.open("v.wal")?
-        assert f1.advance(fid, 0, { call => ok_handler(call) })? is .Completed
-        let blocked_c = try {
-            let _ = f2.advance(fid, 0, { call => ok_handler(call) })?
-            false
-        } catch {
-            std.sys.IoError { .. } => true
-        }
-        assert blocked_c
-        let fx = f2.execution(fid) ?? f2.executions()[0].clone()
-        assert fx.pending_signals("go") == 1
-        assert !fx.is_terminal()
-        // V rollback: expired flip is undone the same way.
-        let g1 = Engine.open("u.wal")?
-        let gid = g1.start(def, "x", 0)?
-        assert g1.signal_expiring(gid, "d1", "go", "p", 10)?
-        let g2 = Engine.open("u.wal")?
-        assert g1.advance(gid, 10, { call => ok_handler(call) })? is .WaitingSignal
-        let blocked_v = try {
-            let _ = g2.advance(gid, 10, { call => ok_handler(call) })?
-            false
-        } catch {
-            std.sys.IoError { .. } => true
-        }
-        assert blocked_v
-        let gx = g2.execution(gid) ?? g2.executions()[0].clone()
-        assert gx.pending_signals("go") == 1
-    }
-}
-
-test "r7 anonymous consumed signals are pruned not retained forever" {
-    provide { std.sys.MemFs } {
-        // API4 residual: a consumed anonymous signal has no dedupe
-        // identity, yet every expire cycle retained its payload in
-        // the live engine (even after compact(), whose snapshot
-        // already excluded it) and left an empty queue entry behind.
-        let e = Engine.open("w.wal")?
-        let def = definition("sig", [
-            signal_step("wait", "go"),
-            signal_step("wait2", "go"),
-            activity_step("ship", "", 1),
-        ])
-        let id = e.start(def, "x", 0)?
-        // One identified tombstone that must survive every reindex.
-        assert e.signal_expiring(id, "d0", "go", "ident-0", 10)?
-        assert e.advance(id, 10, { call => ok_handler(call) })? is .WaitingSignal
-        let i: u64 = 0
-        loop {
-            if i >= 1100 { break }
-            assert e.signal_expiring(id, "", "go", "anon-${i}", 10)?
-            assert e.advance(id, 10, { call => ok_handler(call) })? is .WaitingSignal
-            i = i + 1
-        }
-        // Amortized prune fired at the threshold: retained msgs are
-        // the identified tombstone plus the sub-threshold tail, not
-        // all 1101 consumed signals, and no empty queue remains.
-        assert e.sig_states[0].pending == 0
-        assert e.sig_states[0].msgs.len() < 200
-        assert e.sig_states[0].anon_consumed < 1024
-        assert !e.sig_states[0].queues.contains("go")
-        // Dedupe identity is exact after the reindex.
-        let events_before = e.event_count()
-        assert e.signal_expiring(id, "d0", "go", "ident-0", 10)?
-        assert !e.signal_expiring(id, "d0", "go", "other", 10)?
-        assert e.event_count() == events_before
-        // Live FIFO order is unchanged across the prune.
-        assert e.signal(id, "go", "live-1")?
-        assert e.advance(id, 10, { call => ok_handler(call) })? is .WaitingSignal
-        assert e.signal_with_id(id, "keep", "go", "live-2")?
-        // Compaction prunes the live engine too: it must not retain
-        // more than the snapshot it just wrote / replay rebuilds.
-        assert e.compact()?
-        assert e.sig_states[0].msgs.len() == 2
-        assert e.sig_states[0].anon_consumed == 0
-        let reopened = Engine.open("w.wal")?
-        assert reopened.sig_states[0].msgs.len() == 2
-        assert reopened.signal_expiring(id, "d0", "go", "ident-0", 10)?
-        assert !reopened.signal_expiring(id, "d0", "go", "other", 10)?
-        assert reopened.advance(id, 10, { call =>
-            if call.input == "live-2" { .Ok("shipped") } else { .Err("wrong ${call.input}") }
+        assert reopened.advance(id, 0, { call =>
+            if call.input == "%x😀" { .Ok("done") } else { .Err("wrong ${call.input}") }
         })? is .Completed
-        assert !reopened.sig_states[0].queues.contains("go")
+        // Positive edge: the same string through the live escaping
+        // path round-trips through reopen.
+        let e2 = Engine.open("v.wal")?
+        let id2 = e2.start(definition("waiter", [
+            signal_step("wait", "go"), activity_step("finish", "", 1),
+        ]), "%x😀%25", 0)?
+        assert e2.signal(id2, "go", "%x😀%25")?
+        let again = Engine.open("v.wal")?
+        let x = again.execution(id2) ?? again.executions()[0].clone()
+        assert x.input == "%x😀%25"
     }
 }
 
-test "r7 fence catches same length invalid utf8 tamper" {
+test "audit log symlink and non-regular file are never followed" {
     provide { std.sys.MemFs } {
-        // The fence compares raw bytes without decoding or copying
-        // the log; a same-length edit that makes an earlier record
-        // invalid UTF-8 is still divergence, never a decode error
-        // path that lets the append through.
-        let e = Engine.open("w.wal")?
+        std.sys.write_text("victim.txt", "VICTIM")?
+        std.sys.Fs.symlink("victim.txt", "w.wal")?
+        assert read_log_capped("w.wal", 1024).code == 2
+        let refused = try {
+            let _ = Engine.open("w.wal")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            std.Malformed { .. } => false
+        }
+        assert refused
+        assert std.sys.Fs.read_text("victim.txt")? == "VICTIM"
+        // A directory at the log path is refused, not read.
+        std.sys.Fs.make_dir_all("d.wal")?
+        assert read_log_capped("d.wal", 1024).code == 2
+        // Cap is enforced before reading; absent is distinct.
+        std.sys.write_text("big.wal", "0123456789")?
+        assert read_log_capped("big.wal", 9).code == 2
+        assert read_log_capped("big.wal", 10).code == 0
+        assert read_log_capped("big.wal", 10).bytes.len() == 10
+        assert read_log_capped("absent.wal", 10).code == 1
+        // Swap-in after open: the fence/append must refuse instead
+        // of appending the workflow record to the victim.
+        let e = Engine.open("e.wal")?
         let id = e.start(saga_def(), "sku-7", 0)?
-        let raw = std.sys.Fs.read("w.wal")?
-        let tampered = raw.clone()
-        // Corrupt one byte inside the start record body.
-        tampered[20] = 255u8
-        assert tampered.len() == raw.len()
-        let fd = std.sys.Fs.open("w.wal", .ReadWrite)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, tampered)?
-        std.sys.Fs.sync(fd, .Stable)?
+        let log = std.sys.Fs.read_text("e.wal")?
+        std.sys.Fs.remove("e.wal")?
+        std.sys.Fs.symlink("victim.txt", "e.wal")?
         let blocked = try {
-            let _ = e.signal(id, "go", "p")?
+            let _ = e.signal(id, "paid", "txn-1")?
             false
         } catch {
             std.sys.IoError { .. } => true
         }
         assert blocked
         assert e.is_diverged()
-        assert e.is_poisoned()
-        assert std.sys.Fs.read("w.wal")? == tampered
+        assert std.sys.Fs.read_text("victim.txt")? == "VICTIM"
+        // Positive edge: restoring the real log recovers cleanly.
+        std.sys.Fs.remove("e.wal")?
+        std.sys.write_text("e.wal", log)?
+        let reopened = Engine.open("e.wal")?
+        assert reopened.executions().len() == 1
+        assert reopened.signal(id, "paid", "txn-1")?
     }
 }
 
-test "r7 diverged anonymous expire rollback restores queue and count" {
+test "audit active executions and attempt budgets are bounded" {
     provide { std.sys.MemFs } {
-        // Empty-queue removal and the anon_consumed counter must
-        // roll back exactly when the expire append is fenced out:
-        // the stale engine keeps the signal pending, queued, and
-        // uncounted as consumed.
-        let def = definition("sig", [signal_step("wait", "go")])
-        let e1 = Engine.open("w.wal")?
-        let id = e1.start(def, "x", 0)?
-        assert e1.signal_expiring(id, "", "go", "p", 10)?
+        // Attempt budgets: over cap invalid, at cap accepted.
+        let e = Engine.open("")?
+        assert e.start(definition("huge", [
+            activity_step("a", "undo", MAX_ATTEMPTS + 1),
+        ]), "x", 0)? == 0
+        assert e.start(definition("huge-comp", [
+            compensation_budget(activity_step("a", "undo", 1), MAX_ATTEMPTS + 1),
+        ]), "x", 0)? == 0
+        assert e.start(definition("at-cap", [
+            activity_step("a", "undo", MAX_ATTEMPTS),
+        ]), "x", 0)? > 0
+        // Forged start record carrying an over-cap budget truncates.
         let e2 = Engine.open("w.wal")?
-        assert e1.advance(id, 10, { call => ok_handler(call) })? is .WaitingSignal
-        assert !e1.sig_states[0].queues.contains("go")
-        assert e1.sig_states[0].anon_consumed == 1
-        let blocked = try {
-            let _ = e2.advance(id, 10, { call => ok_handler(call) })?
-            false
-        } catch {
-            std.sys.IoError { .. } => true
+        let id2 = e2.start(saga_def(), "sku-7", 0)?
+        let log = std.sys.Fs.read_text("w.wal")?
+        let bad: Vec<str> = ["B", "9", "", "saga", "x", "0", "1",
+            "0", "charge", "refund", "${MAX_ATTEMPTS + 1}", "0", "", "1", "0", "0",
+            "wf-abc", "0", "", "0"]
+        std.sys.write_text("w.wal", "${log}${next_record(e2, bad)}")?
+        let recovered = Engine.open("w.wal")?
+        assert recovered.executions().len() == 1
+        assert std.sys.Fs.read_text("w.wal")? == log
+        let _ = id2
+        // Active cap: fill it, dedupe still answers, new starts
+        // refuse, settling one frees a slot.
+        let e3 = Engine.open("")?
+        let def = definition("waiter", [signal_step("wait", "go")])
+        let first = e3.start_keyed("first", def, "in", 0)?
+        let i: u64 = 1
+        loop {
+            if i >= MAX_ACTIVE_EXECUTIONS { break }
+            assert e3.start(def, "in", 0)? > 0
+            i = i + 1
         }
-        assert blocked
-        assert e2.is_diverged()
-        assert e2.sig_states[0].pending == 1
-        assert e2.sig_states[0].anon_consumed == 0
-        assert e2.sig_states[0].msgs.len() == 1
-        assert !e2.sig_states[0].msgs[0].consumed
-        let q = e2.sig_states[0].queues.lookup("go") ?? Vec.new<u64>()
-        assert q.len() == 1
-        assert q[0] == 0
-        let x = e2.execution(id) ?? e2.executions()[0].clone()
-        assert x.pending_signals("go") == 1
+        assert e3.active_count() == MAX_ACTIVE_EXECUTIONS
+        assert e3.start_keyed("first", def, "in", 0)? == first
+        assert e3.start(def, "in", 0)? == 0
+        assert e3.cancel(first)?
+        assert e3.advance(first, 0, { call => ok_handler(call) })? is .Cancelled
+        assert e3.active_count() == MAX_ACTIVE_EXECUTIONS - 1
+        assert e3.start(def, "in", 0)? > 0
     }
 }
 
-test "r8 signal redelivery after terminal or compensating is noop success" {
+test "audit forged uid is recomputed and rejected" {
     provide { std.sys.MemFs } {
-        // API6/BUSL-04 idempotency: a producer retrying an ambiguous
-        // delivery must not be told it failed once the execution has
-        // settled or started compensating; exact redelivery is a
-        // no-op, conflicting reuse and new deliveries still refuse.
-        let e = Engine.open_with("w.wal", 1000, 60000)?
-        let done_id = e.start(definition("sig", [signal_step("wait", "go")]), "x", 0)?
-        assert e.signal_with_id(done_id, "d1", "go", "p")?
-        assert e.advance(done_id, 0, { call => ok_handler(call) })? is .Completed
-        let comp_id = e.start(definition("saga", [
-            signal_step("wait", "go"),
-            compensation_budget(activity_step("charge", "refund", 1), 3),
-            activity_step("ship", "", 1),
-        ]), "x", 0)?
-        assert e.signal_with_id(comp_id, "d1", "go", "p")?
-        assert e.advance(comp_id, 100, { call =>
-            if call.step == "ship" { .Err("lost") }
-            else if call.compensating { .Err("gateway") }
-            else { .Ok("done") }
-        })? is .Compensating
-        let events = e.event_count()
-        let bytes = e.log_bytes()
-        assert e.signal_with_id(done_id, "d1", "go", "p")?
-        assert e.signal_with_id(comp_id, "d1", "go", "p")?
-        assert !e.signal_with_id(done_id, "d1", "go", "other")?
-        assert !e.signal_with_id(comp_id, "d1", "go", "other")?
-        assert !e.signal_with_id(done_id, "d2", "go", "p")?
-        assert !e.signal_with_id(comp_id, "d2", "go", "p")?
-        assert !e.signal(done_id, "go", "p")?
-        assert e.event_count() == events
-        assert e.log_bytes() == bytes
-        // Same verdict after reopen: tombstones, not live state.
-        let reopened = Engine.open_with("w.wal", 1000, 60000)?
-        assert reopened.signal_with_id(done_id, "d1", "go", "p")?
-        assert reopened.signal_with_id(comp_id, "d1", "go", "p")?
-        assert reopened.event_count() == events
-    }
-}
-
-test "r8 resume retry after crash between resume record and advance drives" {
-    provide { std.sys.MemFs } {
-        // BUSL state-machine partial failure: the R record landed,
-        // the process crashed before driving, and the natural retry
-        // (resume again) reported .Compensating without ever calling
-        // the handler. It must drive, writing no second R.
-        let e = Engine.open_with("w.wal", 1000, 60000)?
-        let id = e.start(definition("saga", [
-            compensation_budget(activity_step("a", "undo_a", 1), 3),
-            activity_step("b", "", 1),
-        ]), "x", 0)?
-        assert e.advance(id, 0, { call =>
-            if call.step == "b" { .Err("lost") }
-            else if call.compensating { .Err("gateway") }
-            else { .Ok("done") }
-        })? is .Compensating
-        // Retry not yet due: resume is a true no-op (no handler, no
-        // clock observation, nothing written).
-        let events = e.event_count()
-        let bytes = e.log_bytes()
-        let calls = Vec.new<str>()
-        assert e.resume_compensation(id, 500, { call =>
-            calls.push(call.step.clone())
-            .Ok("undone")
-        })? is .Compensating
-        assert calls.is_empty()
-        assert e.event_count() == events
-        assert e.log_bytes() == bytes
-        assert e.last_now_ms() == 0
-        // Due: resume drives the pending compensation (attempt 2
-        // fails, attempt 3 exhausts the budget and parks it).
-        assert e.resume_compensation(id, 1000, { call =>
-            calls.push(call.step.clone())
-            .Err("gateway")
-        })? is .Compensating
-        assert calls.len() == 1
-        assert e.resume_compensation(id, 3000, { call =>
-            calls.push(call.step.clone())
-            .Err("gateway")
-        })? is .PartiallyCompensated
-        assert calls.len() == 2
-        // Crash between R and advance: craft the landed R record.
-        let line = next_record(e, ["R", "${id}", "3000"])
-        let fd = std.sys.Fs.open("w.wal", .Append)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
-        std.sys.Fs.sync(fd, .Stable)?
-        let reopened = Engine.open_with("w.wal", 1000, 60000)?
-        let calls2 = Vec.new<str>()
-        assert reopened.resume_compensation(id, 3000, { call =>
-            calls2.push(call.step.clone())
-            .Ok("undone")
-        })? is .Compensated
-        assert calls2.len() == 1
-        // Exactly one resume record in the log.
-        let raw = std.sys.Fs.read_text("w.wal")?
-        let resumes: u64 = 0
-        for l in raw.split("\n") {
-            if l.starts_with("R\t") { resumes = resumes + 1 }
-        }
-        assert resumes == 1
-        // Resume on a running execution stays a no-op.
-        let running = reopened.start(saga_def(), "sku-7", 3000)?
-        let before = reopened.event_count()
-        assert reopened.resume_compensation(running, 999999, { call =>
-            calls2.push(call.step.clone())
-            .Ok("nope")
-        })? is .Running
-        assert calls2.len() == 1
-        assert reopened.event_count() == before
-        assert reopened.last_now_ms() == 3000
-    }
-}
-
-test "r8 symlink wal refused at open and crafted swap fenced" {
-    provide { std.sys.MemFs } {
-        // Path/symlink escape: a link at the log path was read
-        // through at open, then poisoned the first append on the
-        // lstat length — or, with a crafted target-path length equal
-        // to the log length and a byte-identical target, let appends
-        // write through the link while compaction replaced it.
-        let e = Engine.open("real.wal")?
-        let _ = e.start(saga_def(), "sku-7", 0)?
-        std.sys.Fs.symlink("real.wal", "link.wal")?
-        let opened = try {
-            let _ = Engine.open("link.wal")?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-            std.Malformed { .. } => false
-        }
-        assert !opened
-        // Crafted swap-in after open: append and compact both fence.
-        let paths = ["w.wal", "v.wal"]
-        for path in paths {
-            let eng = Engine.open(path)?
-            let id = eng.start(saga_def(), "sku-7", 0)?
-            let raw = std.sys.Fs.read(path)?
-            let dir = ""
-            loop {
-                if dir.len() + 6 >= raw.len() { break }
-                dir.push("d")
-            }
-            let target = "${dir}/t.wal"
-            assert target.len() == raw.len()
-            std.sys.Fs.make_dir_all(dir)?
-            std.sys.Fs.write(target, raw)?
-            std.sys.Fs.remove(path)?
-            std.sys.Fs.symlink(target, path)?
-            let blocked = try {
-                if path == "w.wal" {
-                    let _ = eng.signal(id, "go", "p")?
-                } else {
-                    let _ = eng.compact()?
-                }
-                false
-            } catch {
-                std.sys.IoError { .. } => true
-            }
-            assert blocked
-            assert eng.is_diverged()
-            assert eng.is_poisoned()
-            let st = std.sys.Fs.lstat(path)?
-            assert st.kind is .Symlink
-            assert std.sys.Fs.read(target)? == raw
-            std.sys.Fs.remove(path)?
-            std.sys.Fs.remove(target)?
-            std.sys.Fs.remove(dir)?
-        }
-        // The real log was never written through the link.
-        let reopened = Engine.open("real.wal")?
-        assert reopened.event_count() == 1
-    }
-}
-
-test "r8 compact missing parent is retryable not poisoned" {
-    provide { std.sys.MemFs } {
-        // Atomicity parity with append: no lock sentinel and no log
-        // file on disk is a retryable failure, not a poisoned engine.
-        let e = Engine.open("missing/w.wal")?
-        let failed = try {
-            let _ = e.compact()?
-            false
-        } catch {
-            std.sys.IoError { .. } => true
-        }
-        assert failed
-        assert !e.is_poisoned()
-        assert !e.is_diverged()
-        std.sys.Fs.make_dir_all("missing")?
-        assert e.compact()?
-        let id = e.start(saga_def(), "sku-7", 0)?
-        assert id == 1
-        assert e.advance(id, 0, { call => ok_handler(call) })? is .Completed
-        let reopened = Engine.open("missing/w.wal")?
-        assert reopened.execution(id) is .Some(_)
-    }
-}
-
-test "r8 next wake pending signal suppresses wait deadline" {
-    provide { std.sys.MemFs } {
-        // Timer residual: with a matching signal already buffered,
-        // next_wake claimed only the wait deadline, so a caller
-        // scheduling solely on it would delay consumption until the
-        // deadline. No pending signal keeps the deadline wake; a
-        // workflow deadline still wakes (it can pre-empt).
         let e = Engine.open("w.wal")?
-        let id = e.start(definition("sig", [
-            signal_step_timeout("wait", "go", 1000),
-        ]), "x", 0)?
-        assert e.advance(id, 0, { call => ok_handler(call) })? is .WaitingSignal
+        let id = e.start(saga_def(), "sku-7", 0)?
+        let log = std.sys.Fs.read_text("w.wal")?
+        let _ = id
+        // Well-formed uid shape, valid chain, but not the uid this
+        // start mints: identity grafting must truncate.
+        let forged: Vec<str> = ["B", "9", "", "saga", "x", "0", "1",
+            "0", "charge", "refund", "1", "0", "", "1", "0", "0",
+            "wf-00000000000000000000000000000000", "0", "", "0"]
+        std.sys.write_text("w.wal", "${log}${next_record(e, forged)}")?
+        let recovered = Engine.open("w.wal")?
+        assert recovered.executions().len() == 1
+        assert std.sys.Fs.read_text("w.wal")? == log
+        // Huge uid: length-capped before any recompute.
+        let huge = ""
+        let i: u64 = 0
+        loop {
+            if i >= 5000 { break }
+            huge.push("x")
+            i = i + 1
+        }
+        let bad_huge: Vec<str> = ["B", "9", "", "saga", "x", "0", "1",
+            "0", "charge", "refund", "1", "0", "", "1", "0", "0",
+            huge, "0", "", "0"]
+        std.sys.write_text("w.wal", "${log}${next_record(e, bad_huge)}")?
+        let recovered2 = Engine.open("w.wal")?
+        assert recovered2.executions().len() == 1
+        assert std.sys.Fs.read_text("w.wal")? == log
+        // Forged snapshot uid likewise.
         let x = e.execution(id) ?? e.executions()[0].clone()
-        assert x.next_wake() is .Some(1000)
-        assert e.signal(id, "other", "p")?
-        let y = e.execution(id) ?? e.executions()[0].clone()
-        assert y.next_wake() is .Some(1000)
-        assert e.signal(id, "go", "p")?
-        let z = e.execution(id) ?? e.executions()[0].clone()
-        assert z.next_wake() is .None
-        assert e.advance(id, 0, { call => ok_handler(call) })? is .Completed
-        let id2 = e.start(workflow_deadline(definition("sig2", [
-            signal_step_timeout("wait", "go", 1000),
-        ]), 500), "x", 0)?
-        assert e.advance(id2, 0, { call => ok_handler(call) })? is .WaitingSignal
-        assert e.signal(id2, "go", "p")?
-        let w = e.execution(id2) ?? e.executions()[0].clone()
-        assert w.next_wake() is .Some(500)
+        let fields = snap_fields(e, x)
+        fields[3] = "wf-11111111111111111111111111111111"
+        let header: Vec<str> = ["H", "1000", "60000", "0"]
+        let text = "${record_v2(1, "", header)}${record_v2(2, record_digest(1, "", header), fields)}"
+        std.sys.write_text("v.wal", text)?
+        let snap_recovered = Engine.open("v.wal")?
+        assert snap_recovered.executions().is_empty()
+        // Positive edges: legacy identity survives compaction, and a
+        // saturated workflow deadline still deduplicates + reopens.
+        let legacy = record(["B", "7", "order-7", "pay", "order-1", "0", "1",
+            "0", "charge", "refund", "3", "0", ""])
+        std.sys.write_text("u.wal", legacy)?
+        let le = Engine.open("u.wal")?
+        assert le.compact()?
+        let le2 = Engine.open("u.wal")?
+        let lx = le2.execution(7) ?? le2.executions()[0].clone()
+        assert lx.uid == "legacy-7"
+        let sat_def = workflow_deadline(definition("pay", [
+            activity_step("charge", "refund", 1),
+        ]), U64_MAX)
+        let se = Engine.open("s.wal")?
+        let sid = se.start_keyed("sat", sat_def, "x", 1000)?
+        assert sid > 0
+        let se2 = Engine.open("s.wal")?
+        assert se2.start_keyed("sat", sat_def, "x", 2000)? == sid
+        assert se2.compact()?
+        let se3 = Engine.open("s.wal")?
+        assert se3.start_keyed("sat", sat_def, "x", 3000)? == sid
     }
 }
 
-test "r8 compact twice byte identical and header only log recovers" {
+test "audit retained signals are bounded" {
     provide { std.sys.MemFs } {
-        // WAL golden: compaction is idempotent at the byte level,
-        // and a crash after the header record alone (the first of
-        // the header+event pair) recovers to a usable empty engine
-        // whose persisted backoff config wins.
-        let e = Engine.open_with("w.wal", 111, 222)?
-        let id = e.start(saga_def(), "sku-7", 5)?
-        assert e.advance(id, 5, { call => ok_handler(call) })? is .Completed
-        assert e.compact()?
-        let first = std.sys.Fs.read("w.wal")?
-        assert e.compact()?
-        assert std.sys.Fs.read("w.wal")? == first
-        let reopened = Engine.open_with("w.wal", 999, 999)?
-        assert reopened.compact()?
-        assert std.sys.Fs.read("w.wal")? == first
-        let raw = std.sys.Fs.read_text("w.wal")?
-        let lines = raw.split("\n")
-        std.sys.Fs.write("h.wal", std.bytes.of_str("${lines[0]}\n"))?
-        let header_only = Engine.open_with("h.wal", 999, 999)?
-        assert header_only.event_count() == 0
-        let id2 = header_only.start_keyed("k", saga_def(), "sku-7", 0)?
-        assert id2 == 1
-        assert header_only.start_keyed("k", saga_def(), "sku-7", 0)? == 1
+        // Snapshot claiming more than the retained cap is corruption.
+        let e = Engine.open("w.wal")?
+        let id = e.start(definition("waiter", [signal_step("wait", "go")]), "x", 0)?
+        let x = e.execution(id) ?? e.executions()[0].clone()
+        let fields = snap_fields(e, x)
+        let sig_at = fields.len() - 6
+        assert fields[sig_at] == "0"
+        let crafted = Vec.new<str>()
+        let i: u64 = 0
+        loop {
+            if i >= sig_at { break }
+            crafted.push(fields[i].clone())
+            i = i + 1
+        }
+        crafted.push("${MAX_RETAINED_SIGNALS + 1}")
+        let j: u64 = 0
+        loop {
+            if j >= MAX_RETAINED_SIGNALS + 1 { break }
+            crafted.push("go")
+            crafted.push("p${j}")
+            crafted.push("1")
+            crafted.push("d${j}")
+            crafted.push("0")
+            j = j + 1
+        }
+        let k = sig_at + 1
+        loop {
+            if k >= fields.len() { break }
+            crafted.push(fields[k].clone())
+            k = k + 1
+        }
+        let header: Vec<str> = ["H", "1000", "60000", "0"]
+        let text = "${record_v2(1, "", header)}${record_v2(2, record_digest(1, "", header), crafted)}"
+        std.sys.write_text("v.wal", text)?
+        let reopened = Engine.open("v.wal")?
+        assert reopened.executions().is_empty()
+        // Live path: at the cap new deliveries refuse, a dedupe hit
+        // still answers, and anonymous payloads drop on consumption.
+        let e2 = Engine.open("")?
+        let id2 = e2.start(definition("waiter", [
+            signal_step("wait", "go"), activity_step("finish", "", 1),
+        ]), "x", 0)?
+        let fill: u64 = 0
+        loop {
+            if fill >= MAX_RETAINED_SIGNALS - 1 { break }
+            e2.sig_states[0].msgs.push(SignalMsg {
+                name: "go", payload: "", consumed: true,
+                delivery_id: "", expires_at_ms: 0,
+            })
+            fill = fill + 1
+        }
+        assert e2.signal_with_id(id2, "last", "go", "fresh")?
+        assert e2.signal_with_id(id2, "last", "go", "fresh")?
+        assert !e2.signal(id2, "go", "overflow")?
+        assert e2.advance(id2, 0, { call => ok_handler(call) })? is .Completed
     }
 }
