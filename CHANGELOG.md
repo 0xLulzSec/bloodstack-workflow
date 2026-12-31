@@ -5,79 +5,28 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-31
-
 ### Fixed
 
-- Differential r8 (fsync/atomicity/idempotency/timer residual):
-  exact signal redelivery (`signal_with_id`/`signal_expiring`) is
-  now a no-op success even after the execution has settled or
-  started compensating — a producer retrying an ambiguous delivery
-  was previously told it failed when it had landed — while
-  conflicting reuse and new deliveries to terminal/compensating
-  executions still refuse and write nothing. Retrying
-  `resume_compensation` after a crash between the resume record
-  and driving now drives the re-armed compensations (no second
-  resume record) instead of reporting `.Compensating` without
-  calling the handler; a compensating execution whose retry is
-  not yet due is left untouched. The log path must be a regular
-  file: a symlink (or directory/FIFO/device) is refused at `open`
-  instead of being read through and poisoning the first append,
-  and a crafted symlink swapped in after open — target-path
-  length equal to the log length, byte-identical target — is
-  fenced as divergence on append and `compact` instead of letting
-  appends write through the link while compaction replaced it;
-  torn-tail truncation opens no-follow. `compact` with no lock
-  sentinel and no log file on disk (e.g. missing parent directory)
-  is now a retryable failure like append, not a poisoned engine.
-  `next_wake()` no longer claims a signal wait deadline when a
-  matching signal is already buffered (consumption can progress
-  on the next advance; the workflow deadline still wakes). WAL
-  format and bytes for a given workload are unchanged; compaction
-  is byte-identical when repeated.
+- Audit hardening (workflow log TOCTOU / unbounded growth / forged
+  identity / crafted-WAL trap): log reads are capped
+  (`MAX_LOG_BYTES`) and no-follow with regular-file and inode
+  verification, and appends/truncates open no-follow and
+  fstat-verify kind, exact acknowledged length, link count and
+  0600-class permissions before writing at the acknowledged
+  offset — a log path swapped for a symlink, FIFO or device is
+  refused instead of being read through, appended to or truncated.
+  Replay no longer rescans the rest of the log per record.
+  `MAX_ACTIVE_EXECUTIONS`, `MAX_ATTEMPTS` and
+  `MAX_RETAINED_SIGNALS` bound active executions, retry budgets
+  and signal tombstones live and on replay; anonymous signal
+  payloads drop on consumption. Start/snapshot uids are recomputed
+  from id/key/definition/input (legacy `legacy-<id>` still
+  replays). `unescape` compares code bytes directly instead of
+  slicing across a multi-byte boundary, so a crafted `%x<emoji>`
+  field no longer traps replay. CI actions are SHA-pinned on
+  ubuntu-24.04 and CI runs ci-smoke.
 
-- Perf r7 (API4, unrestricted resource consumption): consumed
-  anonymous signals are no longer retained for the life of the
-  engine. They carry no dedupe identity, but an anonymous
-  expire/consume cycle previously retained every payload (up to
-  `MAX_SIGNAL_PAYLOAD_BYTES` each) in memory even after
-  `compact()` — whose snapshot already excluded them, so the live
-  engine retained strictly more than its own snapshot/replay
-  rebuilt — and left an empty per-name queue entry behind. They
-  are now counted and dropped amortized (once at least 1024 make
-  up at least half of an execution's signal list, after the
-  durable append, never inside the rollback journal), in full at
-  compaction and replay; emptied signal queues are removed, so
-  the queue map holds exactly the names with pending signals.
-  Identified dedupe tombstones, FIFO order and expiry
-  identification are unchanged, and the WAL format and bytes for
-  a given workload are unchanged. The single-writer fence now
-  compares raw bytes against the acknowledged log in place
-  instead of allocating a second log-sized copy per append (same
-  diverged verdict, including on invalid UTF-8; it remains
-  O(log size) by design), compaction snapshot serialization
-  no longer clones every retained signal payload to write it, and
-  slot compaction takes survivors' signal state instead of
-  cloning it, so a batch of pruned executions no longer costs
-  O(survivor tombstones) each time it recurs.
-
-- Perf r6 (API4, unrestricted resource consumption): signal state
-  moved out of `Execution` into an indexed per-execution side state
-  (delivery-id map, pending counter, per-name FIFO pending queues,
-  pending-count-by-name on the execution). Consumed identified
-  signals are retained forever as dedupe tombstones, and an
-  expire/redeliver cycle previously made every delivery, consumption,
-  expiry, status check and execution clone O(tombstones) — quadratic
-  over the cycle (4,000 cycles: 16.0s in-memory, batch time growing
-  ~16x; after: 0.27s, flat batches). Dedupe semantics are unchanged
-  (oldest tombstone still dedupes/conflicts, across compaction and
-  restart), the append journal undoes exactly the one signal
-  mutation an append can make, and the WAL format and bytes for a
-  given workload are unchanged. The single-writer fence now compares
-  raw bytes instead of UTF-8-decoding the whole log per append
-  (same diverged verdict on invalid UTF-8, ~2x faster fence batches
-  on a 4.8 MB log); it remains O(log size) by design, since that is
-  what catches a same-length in-place edit of an earlier record.
+### Fixed
 
 - Audit fixes: `advance` no longer mutates the clamped clock before
   appending — the clock now moves only inside append's apply, under
@@ -251,6 +200,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
+
+## [0.1.0] - 2026-12-31
 
 ### Added
 
