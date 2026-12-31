@@ -4,45 +4,112 @@ namespace bloodstack_workflow
 //
 // A workflow is an ordered list of steps: activities (run through a caller
 // supplied handler), timers (wait a duration), and signal waits (wait for a
-// named external message). Every state change is one checksummed record
-// appended to the write-ahead log and flushed to stable storage
-// (`SyncMode.Stable`, plus a parent-directory flush when the file is first
-// created) before the change is acknowledged to the caller; opening an
-// engine replays the log through the exact same `apply` path used live, so
-// recovered state is by construction the state the log describes. Appends
-// never rewrite earlier records, so a torn final record (a crash or power
-// loss mid-append) can only lose the unacknowledged tail: it fails its
-// checksum on replay, is dropped with anything after it, and is truncated
-// from the file during `open` before any new append. Durability of an
-// acknowledged event therefore rests on the `std.sys.Fs` layer honouring
-// its sync contract (the host `SystemFs` does; a volatile layer such as
-// `MemFs` obviously cannot survive power loss).
+// named external message). Every state change is one record appended to
+// the write-ahead log and flushed to stable storage (`SyncMode.Stable`,
+// plus a parent-directory flush when the file is first created) before
+// the change is acknowledged to the caller; opening an engine replays the
+// log through the exact same `apply` path used live, so recovered state
+// is by construction the state the log describes. Appends never rewrite
+// earlier records, so a torn final record (a crash or power loss
+// mid-append) can only lose the unacknowledged tail: it fails validation
+// on replay, is truncated from the file during `open` (the byte count is
+// reported by `recovered_torn_bytes()`), and only then may new records
+// be appended. That includes a tail cut mid-character (lines are
+// decoded from raw bytes individually, so invalid UTF-8 in the tail
+// cannot make the acknowledged prefix unreadable) and trailing blank
+// lines, which are truncated instead of entering the prefix where the
+// next append would sit after a blank line and brick the log. Corruption anywhere else — a record that fails validation
+// with further records after it — is not a torn tail: `open` fails with
+// `std.Malformed` and leaves the file untouched for quarantine instead
+// of silently dropping the valid suffix. Durability of an acknowledged
+// event rests on the `std.sys.Fs` layer honouring its sync contract (the
+// host `SystemFs` does; a volatile layer such as `MemFs` obviously cannot
+// survive power loss).
+//
+// Log format v2: every record carries a monotone sequence number and a
+// Blake3 hash chain (`#2.<seq>.<prev>.<digest>`, digest over
+// prev+seq+body, 128-bit truncated), so deleting, duplicating, swapping
+// or editing any record breaks the chain and is detected on replay.
+// Pre-v2 records (djb2 checksum, no seq/chain) still replay as a legacy
+// prefix and the chain continues from them; new appends are always v2.
+// The first record of a new log is a header persisting the retry-backoff
+// configuration (and jitter setting), so reopening with different
+// `open_with` arguments never changes an already-promised retry schedule.
+//
+// Single writer: `open`, every append and `compact` run under an
+// exclusive advisory lock (`Fs.lock_path`, sentinel `.<leaf>.lock`), and
+// every append additionally fences on the on-disk log: under the lock it
+// verifies the file still ends exactly at this engine's acknowledged
+// prefix (length + chain head). A second engine opened on the same file
+// is therefore a snapshot whose writes fail explicitly (and poison it)
+// once the first writer has appended, instead of silently overwriting
+// events, duplicating ids, or re-running completed steps. Reopen to
+// take over after the previous writer stops or crashes (the OS releases
+// its lock; the fencing check makes takeover safe).
 //
 // Durability semantics:
-//   * A completed step is never re-run after a crash: its completion event
-//     is durable in the log before the next step starts.
+//   * A completed step is never re-run after a crash: its completion
+//     event is durable in the log before the next step starts.
 //   * An activity attempt that started but never recorded an outcome (a
 //     crash inside the handler) is re-dispatched after recovery with the
 //     *same* attempt number. The idempotency key identifies the logical
 //     operation (`"<uid>:<step>"`, `"<uid>:<step>:compensate"`), not the
 //     attempt, so it is also identical across ordinary retries: a handler
-//     that dedupes on the key suppresses a side effect that landed before
-//     an ambiguous failure (e.g. a gateway timeout reported as `.Err`).
-//     Delivery is at-least-once. `uid` is persisted in the start record
-//     and derived from the execution id, key, definition and input, so an
-//     id reused after a torn start record still yields a different key
-//     whenever the workflow or input differs.
-//   * Failed activities retry with exponential backoff up to their attempt
-//     budget. Exhausting it starts saga compensation: the compensations of
-//     already-completed steps run in reverse order, each with its own retry
-//     budget. Cancelling an execution compensates the same way.
+//     that dedupes on the key suppresses a side effect that landed
+//     before an ambiguous failure (e.g. a gateway timeout reported as
+//     `.Err`). Delivery is at-least-once. `uid` is persisted in the start
+//     record and derived (128-bit Blake3) from the execution id, key,
+//     definition and input, so an id reused after a torn start record
+//     still yields a different key whenever the workflow or input
+//     differs. A definition whose step names would collide two keys
+//     (compensated step `X` beside a step named `X:compensate`) is
+//     invalid, live and on replay.
+//   * Failed activities retry with exponential backoff (optional
+//     deterministic jitter) up to their attempt budget. Exhausting it —
+//     or a permanent error, a signal timeout, cancellation, or the
+//     workflow deadline — starts saga compensation in reverse order.
+//     The failed / in-flight step itself is compensated too when it
+//     declares a compensation (its last attempt may have landed a
+//     partial side effect). Each compensation has its own attempt
+//     budget; one that exhausts it does not stop the rest: the execution
+//     settles `.PartiallyCompensated` (never a false `.Compensated` when
+//     a completed step had no compensation to run), the original error
+//     and the compensation error are kept separately, and
+//     `resume_compensation` re-arms the exhausted compensations with a
+//     fresh budget epoch.
 //
 // Time is explicit: callers pass `now_ms` (milliseconds, any epoch) to
-// start/advance/signal/cancel/tick, which keeps timers, retry backoff and
-// tests deterministic without a clock dependency. Nothing runs in the
-// background; `advance` (or `tick` for all executions) drives progress and
-// stops as soon as the execution blocks on a timer, a signal, or a retry
-// that is not yet due.
+// start/advance/tick, which keeps timers, retry backoff, deadlines and
+// tests deterministic without a clock dependency. A `now_ms` earlier
+// than one the engine has already seen is clamped to it (clock
+// regression never rewinds a schedule). The clamped clock is recovered
+// on reopen from durable schedule records (attempt dispatch times,
+// timer/signal/retry schedules, snapshot clock field), so restart plus
+// rollback cannot rewind below a promised schedule; a purely observed
+// clock that produced no durable schedule is not persisted. Calls that
+// do no work (deduplicated/conflicting start, unknown/terminal/
+// zero-budget advance, failed start append) never move it. Nothing runs in the background;
+// `advance` (or `tick` for all executions) drives progress and stops as
+// soon as the execution blocks on a timer, a signal, or a retry that is
+// not yet due. Handlers run synchronously on the caller's thread and
+// cannot be preempted: activity timeouts and the workflow deadline are
+// passed to the handler as `ActivityCall.deadline_ms` for cooperative
+// enforcement, and a handler that overruns reports
+// `.Err(timeout_error("..."))` to fail the attempt as retryable, or
+// `.Err(permanent_error("..."))` to fail it without further retries.
+
+// ---------- limits ----------
+
+// Hard bounds enforced on live calls and on replay (a forged record over
+// a limit is corruption). They keep one execution or producer from
+// growing the log and memory without bound.
+pub const MAX_STEPS: u64 = 1024
+pub const MAX_NAME_BYTES: u64 = 256
+pub const MAX_INPUT_BYTES: u64 = 1048576
+pub const MAX_OUTPUT_BYTES: u64 = 1048576
+pub const MAX_ERROR_BYTES: u64 = 65536
+pub const MAX_SIGNAL_PAYLOAD_BYTES: u64 = 65536
+pub const MAX_PENDING_SIGNALS: u64 = 1024
 
 // ---------- definitions ----------
 
@@ -56,26 +123,43 @@ pub enum StepKind {
 pub struct StepDef {
     pub name: str
     pub kind: StepKind
-    // Compensation activity name for a completed activity step; "" for none.
+    // Compensation activity name for an activity step; "" for none. A
+    // completed activity step with "" cannot be undone and makes any
+    // rollback settle .PartiallyCompensated instead of .Compensated.
     pub compensate: str
     // Total attempts allowed, including the first. 0 is treated as 1.
     pub max_attempts: u64
+    // Total compensation attempts allowed. Defaults to max_attempts;
+    // see compensation_budget. 0 is treated as 1.
+    pub comp_max_attempts: u64
     // Timer steps only: wait duration in milliseconds.
     pub timer_ms: u64
     // Signal steps only: the signal name to wait for.
     pub signal: str
+    // Activity steps only: cooperative per-attempt timeout in
+    // milliseconds, 0 for none. Passed to the handler as an absolute
+    // deadline; see the module header for the enforcement contract.
+    pub timeout_ms: u64
+    // Signal steps only: give up waiting after this many milliseconds
+    // (0 waits forever, subject to the workflow deadline) and fail the
+    // step permanently, starting compensation.
+    pub signal_timeout_ms: u64
 }
 
-// An activity step. `compensate` names the saga compensation activity to run
-// if a later step fails permanently ("" for no compensation).
+// An activity step. `compensate` names the saga compensation activity to
+// run if this step's effect must be undone ("" for no compensation).
 pub fn activity_step(name: str, compensate: str, max_attempts: u64) -> StepDef {
+    let tries = if max_attempts == 0 { 1 } else { max_attempts }
     StepDef {
         name: name.clone(),
         kind: .Activity,
         compensate: compensate.clone(),
-        max_attempts: if max_attempts == 0 { 1 } else { max_attempts },
+        max_attempts: tries,
+        comp_max_attempts: tries,
         timer_ms: 0,
         signal: "",
+        timeout_ms: 0,
+        signal_timeout_ms: 0,
     }
 }
 
@@ -86,43 +170,98 @@ pub fn timer_step(name: str, duration_ms: u64) -> StepDef {
         kind: .Timer,
         compensate: "",
         max_attempts: 1,
+        comp_max_attempts: 1,
         timer_ms: duration_ms,
         signal: "",
+        timeout_ms: 0,
+        signal_timeout_ms: 0,
     }
 }
 
-// A signal step: blocks until a signal named `signal` is delivered. Signals
-// delivered early are buffered and consumed in arrival order.
+// A signal step: blocks until a signal named `signal` is delivered.
+// Signals delivered early are buffered and consumed in arrival order.
 pub fn signal_step(name: str, signal: str) -> StepDef {
     StepDef {
         name: name.clone(),
         kind: .Signal,
         compensate: "",
         max_attempts: 1,
+        comp_max_attempts: 1,
         timer_ms: 0,
         signal: signal.clone(),
+        timeout_ms: 0,
+        signal_timeout_ms: 0,
     }
+}
+
+// A signal step that fails permanently (starting compensation) when no
+// matching signal arrives within `timeout_ms` of the step being reached.
+pub fn signal_step_timeout(name: str, signal: str, timeout_ms: u64) -> StepDef {
+    let s = signal_step(name, signal)
+    s.signal_timeout_ms = timeout_ms
+    s
+}
+
+// Copy of `step` with a compensation attempt budget independent of the
+// step's own budget (a step allowed 1 attempt can still give its
+// compensation several).
+pub fn compensation_budget(step: StepDef, comp_max_attempts: u64) -> StepDef {
+    let s = step.clone()
+    s.comp_max_attempts = if comp_max_attempts == 0 { 1 } else { comp_max_attempts }
+    s
+}
+
+// Copy of `step` with a cooperative per-attempt timeout (0 clears it).
+pub fn step_timeout(step: StepDef, timeout_ms: u64) -> StepDef {
+    let s = step.clone()
+    s.timeout_ms = timeout_ms
+    s
 }
 
 pub struct Definition {
     pub name: str
     pub steps: Vec<StepDef>
+    // Handler/plan version, persisted in the start record. Reusing a
+    // start key with a different version is a conflict, so a plan is
+    // never silently resumed under changed semantics. "" if unset.
+    pub version: str
+    // Whole-workflow deadline in milliseconds from start, 0 for none.
+    // Passing it while running starts compensation (like cancellation).
+    pub deadline_ms: u64
 }
 
 pub fn definition(name: str, steps: Vec<StepDef>) -> Definition {
-    Definition { name: name.clone(), steps: steps.clone() }
+    Definition { name: name.clone(), steps: steps.clone(), version: "", deadline_ms: 0 }
 }
 
-// A definition is valid when it has at least one step, every step name is
-// non-empty and unique, and every signal step names a signal.
+pub fn definition_versioned(name: str, version: str, steps: Vec<StepDef>) -> Definition {
+    Definition { name: name.clone(), steps: steps.clone(), version: version.clone(), deadline_ms: 0 }
+}
+
+// Copy of `def` with a whole-workflow deadline (0 clears it).
+pub fn workflow_deadline(def: Definition, deadline_ms: u64) -> Definition {
+    let d = def.clone()
+    d.deadline_ms = deadline_ms
+    d
+}
+
+// A definition is valid when it has at least one step (at most
+// MAX_STEPS), every step name is non-empty, unique and within
+// MAX_NAME_BYTES, and every signal step names a signal.
 pub fn Definition.is_valid(d: Definition) -> bool {
-    if d.name.is_empty() || d.steps.is_empty() { return false }
+    if d.name.is_empty() || d.name.len() > MAX_NAME_BYTES { return false }
+    if d.version.len() > MAX_NAME_BYTES { return false }
+    if d.steps.is_empty() || d.steps.len() > MAX_STEPS { return false }
+    if steps_key_collision(d.steps) { return false }
     let i: u64 = 0
     loop {
         if i >= d.steps.len() { break }
         let s = d.steps[i]
-        if s.name.is_empty() { return false }
-        if s.kind is .Signal && s.signal.is_empty() { return false }
+        if s.name.is_empty() || s.name.len() > MAX_NAME_BYTES { return false }
+        if s.compensate.len() > MAX_NAME_BYTES { return false }
+        if s.kind is .Signal && (s.signal.is_empty() || s.signal.len() > MAX_NAME_BYTES) {
+            return false
+        }
         let j: u64 = i + 1
         loop {
             if j >= d.steps.len() { break }
@@ -132,6 +271,35 @@ pub fn Definition.is_valid(d: Definition) -> bool {
         i = i + 1
     }
     true
+}
+
+// True when a step name would make two idempotency keys identical:
+// the forward key of step "X:compensate" equals the compensation key
+// of a compensated step "X" ("<uid>:X:compensate"), so a handler
+// deduping on the key would suppress one of the two operations.
+fn steps_key_collision(steps: Vec<StepDef>) -> bool {
+    for a in steps {
+        if a.kind is .Activity && !a.compensate.is_empty() {
+            for b in steps {
+                if b.name == "${a.name}:compensate" { return true }
+            }
+        }
+    }
+    false
+}
+
+// Handler error conventions. Returning `.Err(permanent_error("..."))`
+// fails the attempt (or compensation) immediately without consuming the
+// remaining retry budget; `.Err(timeout_error("..."))` marks a
+// cooperative-deadline overrun and stays retryable. Any other `.Err`
+// is retryable until the budget is exhausted.
+pub fn permanent_error(message: str) -> str { "permanent:${message}" }
+pub fn timeout_error(message: str) -> str { "timeout:${message}" }
+
+fn is_permanent(message: str) -> bool { message.starts_with("permanent:") }
+
+fn strip_permanent(message: str) -> str {
+    if is_permanent(message) { message[10..message.len()].clone() } else { message.clone() }
 }
 
 // ---------- public state ----------
@@ -147,6 +315,10 @@ pub enum Status {
     Failed
     Compensated
     Cancelled
+    // Rollback settled but was incomplete: a compensation exhausted its
+    // budget (resumable via resume_compensation) or a completed step
+    // declared no compensation. Never reported as .Compensated.
+    PartiallyCompensated
     Unknown
 }
 
@@ -156,6 +328,9 @@ pub enum Status {
 // `input` is the previous step's output, or the workflow input for the
 // first step. `idempotency_key` identifies the logical operation and is
 // stable across retries and crash re-dispatches; `attempt` is separate.
+// `deadline_ms` is the absolute cooperative deadline for this attempt
+// (the earlier of the step timeout and the workflow deadline), 0 for
+// none, in the same epoch as the `now_ms` passed to `advance`.
 pub struct ActivityCall {
     pub execution_id: u64
     pub step: str
@@ -165,9 +340,11 @@ pub struct ActivityCall {
     pub attempt: u64
     pub compensating: bool
     pub idempotency_key: str
+    pub deadline_ms: u64
 }
 
-// One entry of the event history, rebuilt identically by replay.
+// One entry of the event history, rebuilt identically by replay
+// (including across compaction, which snapshots the history).
 pub struct Event {
     pub seq: u64
     pub execution_id: u64
@@ -182,13 +359,36 @@ pub struct TickStats {
     pub failed: u64
     pub compensated: u64
     pub cancelled: u64
+    pub partially_compensated: u64
     pub blocked: u64
+    // Executions not advanced because the tick event budget ran out.
+    pub deferred: u64
+}
+
+// Point-in-time engine observability snapshot.
+pub struct EngineStats {
+    pub executions: u64
+    pub active: u64
+    pub terminal: u64
+    pub events: u64
+    pub log_bytes: u64
+    pub log_seq: u64
+    pub log_head: str
+    pub recovered_torn_bytes: u64
+    pub poisoned: bool
+    pub diverged: bool
+    pub last_now_ms: u64
 }
 
 struct SignalMsg {
     name: str
     payload: str
     consumed: bool
+    // Producer delivery id for dedupe; "" means no dedupe.
+    delivery_id: str
+    // Absolute expiry in the caller's epoch; 0 never expires. An expired
+    // buffered signal is skipped (recorded) instead of consumed.
+    expires_at_ms: u64
 }
 
 // Execution state codes (the Status enum is derived from these plus the
@@ -199,6 +399,7 @@ const ST_COMPLETED: u64 = 2
 const ST_FAILED: u64 = 3
 const ST_COMPENSATED: u64 = 4
 const ST_CANCELLED: u64 = 5
+const ST_PARTIAL: u64 = 6
 
 pub struct Execution {
     pub id: u64
@@ -206,12 +407,24 @@ pub struct Execution {
     // idempotency key this execution hands to handlers.
     pub uid: str
     pub definition: str
+    pub definition_version: str
     pub input: str
     // Output of the most recently completed step ("" before any).
     pub output: str
-    // Terminal failure / compensation error, "" otherwise.
+    // Original terminal failure error, "" otherwise. A compensation
+    // failure never overwrites this; see compensation_error.
     pub error: str
+    // Most recent compensation failure error, "" if none.
+    pub compensation_error: str
+    // True when rollback settled incomplete (.PartiallyCompensated).
+    pub partial_compensation: bool
+    pub created_at_ms: u64
+    // Absolute workflow deadline, 0 for none.
+    pub deadline_at_ms: u64
+    // True when compensation was started by the workflow deadline.
+    pub deadline_exceeded: bool
     key: str
+    def_deadline_ms: u64
     steps: Vec<StepDef>
     current: u64
     state: u64
@@ -219,9 +432,12 @@ pub struct Execution {
     attempts: Vec<u64>
     comp_attempts: Vec<u64>
     outputs: Vec<str>
+    comp_outputs: Vec<str>
     compensated: Vec<bool>
+    comp_exhausted: Vec<bool>
     comp_order: Vec<str>
     comp_cursor: u64
+    comp_current: u64
     in_flight: bool
     comp_in_flight: bool
     // Explicit scheduled flags: a fire/retry time of 0 is a real time
@@ -230,6 +446,8 @@ pub struct Execution {
     retry_at_ms: u64
     timer_scheduled: bool
     timer_fire_at_ms: u64
+    signal_wait_scheduled: bool
+    signal_deadline_at_ms: u64
     signals: Vec<SignalMsg>
 }
 
@@ -242,6 +460,7 @@ pub fn Execution.status_at(e: Execution, now_ms: u64) -> Status {
     if e.state == ST_FAILED { return .Failed }
     if e.state == ST_COMPENSATED { return .Compensated }
     if e.state == ST_CANCELLED { return .Cancelled }
+    if e.state == ST_PARTIAL { return .PartiallyCompensated }
     if e.state == ST_COMPENSATING { return .Compensating }
     if e.retry_scheduled && e.retry_at_ms > now_ms { return .WaitingRetry }
     if e.current < e.steps.len() {
@@ -274,11 +493,34 @@ pub fn Execution.step_output(e: Execution, step: str) -> Option<str> {
     .None
 }
 
+// Output returned by the step's compensation handler, if it completed.
+pub fn Execution.compensation_output(e: Execution, step: str) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i >= e.steps.len() { break }
+        if e.steps[i].name == step && e.compensated[i] {
+            return .Some(e.comp_outputs[i].clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
 pub fn Execution.attempts_of(e: Execution, step: str) -> u64 {
     let i: u64 = 0
     loop {
         if i >= e.steps.len() { break }
         if e.steps[i].name == step { return e.attempts[i] }
+        i = i + 1
+    }
+    0
+}
+
+pub fn Execution.compensation_attempts_of(e: Execution, step: str) -> u64 {
+    let i: u64 = 0
+    loop {
+        if i >= e.steps.len() { break }
+        if e.steps[i].name == step { return e.comp_attempts[i] }
         i = i + 1
     }
     0
@@ -300,19 +542,31 @@ pub fn Execution.pending_signals(e: Execution, signal: str) -> u64 {
     n
 }
 
-// Earliest time at which `advance` could make progress again (a scheduled
-// retry or timer), or .None when progress needs a signal or a handler, or
-// the execution is terminal. .Some(0) is a real wake time (due at epoch
-// 0), distinct from .None.
+// Earliest time at which `advance` could make progress again (a
+// scheduled retry, timer, signal deadline or the workflow deadline),
+// or .None when progress needs a signal or a handler, or the execution
+// is terminal. .Some(0) is a real wake time (due at epoch 0), distinct
+// from .None.
 pub fn Execution.next_wake(e: Execution) -> Option<u64> {
     if e.is_terminal() { return .None }
-    if e.retry_scheduled { return .Some(e.retry_at_ms) }
+    let wake = 0
+    let has = false
+    if e.retry_scheduled { wake = e.retry_at_ms; has = true }
     if e.state == ST_RUNNING && e.current < e.steps.len() {
         if e.steps[e.current].kind is .Timer && e.timer_scheduled {
-            return .Some(e.timer_fire_at_ms)
+            if !has || e.timer_fire_at_ms < wake { wake = e.timer_fire_at_ms }
+            has = true
+        }
+        if e.steps[e.current].kind is .Signal && e.signal_wait_scheduled {
+            if !has || e.signal_deadline_at_ms < wake { wake = e.signal_deadline_at_ms }
+            has = true
         }
     }
-    .None
+    if e.state == ST_RUNNING && e.deadline_at_ms > 0 {
+        if !has || e.deadline_at_ms < wake { wake = e.deadline_at_ms }
+        has = true
+    }
+    if has { .Some(wake) } else { .None }
 }
 
 // Compatibility form of `next_wake`: 0 means either "due at epoch 0" or
@@ -329,16 +583,29 @@ pub struct Engine {
     next_id: u64
     base_backoff_ms: u64
     max_backoff_ms: u64
+    jitter: bool
+    // Last log sequence number and hash-chain head acknowledged by this
+    // engine (seq 0 / head "" before the first record).
+    seq: u64
+    head: str
+    header_written: bool
+    seen_v2: bool
+    last_now_ms: u64
+    recovered_torn_bytes: u64
     // Set when a failed append could not be repaired back to the last
-    // acknowledged log prefix: further appends are refused rather than
-    // written after a possibly torn record. Reopen to recover.
+    // acknowledged log prefix, or the on-disk log diverged from this
+    // engine (another writer appended): further appends are refused
+    // rather than written after a torn or foreign record. Reopen to
+    // recover / take over.
     poisoned: bool
+    diverged: bool
+    advance_truncated: bool
 }
 
 const U64_MAX: u64 = 18446744073709551615
 
-// Saturating addition for fire/retry times: a huge duration pins the
-// wake time at U64_MAX instead of wrapping into the past.
+// Saturating addition for fire/retry/deadline times: a huge duration
+// pins the wake time at U64_MAX instead of wrapping into the past.
 fn saturating_add(a: u64, b: u64) -> u64 {
     if a > U64_MAX - b { U64_MAX } else { a + b }
 }
@@ -395,6 +662,8 @@ fn unescape(s: str) -> str {
     buf.to_str() ?? s.clone()
 }
 
+// Legacy v1 checksum (djb2 mod 1e9+7), kept only to verify pre-v2
+// records during replay migration. New records never use it.
 fn checksum(s: str) -> u64 {
     let h: u64 = 5381
     let i: u64 = 0
@@ -406,25 +675,116 @@ fn checksum(s: str) -> u64 {
     h
 }
 
+// Legacy v1 record encoding, kept for replaying (and crafting in tests)
+// pre-v2 logs. The engine itself only writes v2 records.
 fn record(fields: Vec<str>) -> str {
     let body = std.text.join(fields, "\t")
     "${body}\t#${checksum(body)}\n"
 }
 
-// Returns the record fields, or None when the line is torn/corrupt.
-fn parse_record(line: str) -> Option<Vec<str>> {
+fn hex16(bytes: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        let b = bytes[i].to_u64()
+        buf.push_byte(digits.byte(b / 16))
+        buf.push_byte(digits.byte(b % 16))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// Hash-chain digest of one record: Blake3 over prev+seq+body, truncated
+// to 128 bits hex. Binding seq and prev makes deletion, duplication,
+// reordering and editing of any record detectable at replay.
+fn record_digest(seq: u64, prev: str, fields: Vec<str>) -> str {
+    let body = std.text.join(fields, "\t")
+    hex16(std.hash.blake3(std.bytes.of_str("${prev}.${seq}.${body}")))
+}
+
+fn record_v2(seq: u64, prev: str, fields: Vec<str>) -> str {
+    let body = std.text.join(fields, "\t")
+    "${body}\t#2.${seq}.${prev}.${record_digest(seq, prev, fields)}\n"
+}
+
+struct Parsed {
+    fields: Vec<str>
+    version: u64
+    seq: u64
+    prev: str
+    digest: str
+}
+
+// Returns the parsed record, or None when the line is torn/corrupt.
+// Chain position (seq/prev) is validated by the replay loop, which
+// knows the expected values; this checks form and self-consistency.
+fn parse_record(line: str) -> Option<Parsed> {
     let parts = line.split("\t")
     if parts.len() < 2 { return .None }
     let tag = parts[parts.len() - 1]
     if !tag.starts_with("#") { return .None }
-    let want = std.num.parse_u64(tag[1..tag.len()]) ?? 18446744073709551615
     let fields = parts.slice(0, parts.len() - 1)
-    if checksum(std.text.join(fields, "\t")) != want { return .None }
-    .Some(fields)
+    if tag.starts_with("#2.") {
+        let bits = tag[3..tag.len()].clone().split(".")
+        if bits.len() != 3 { return .None }
+        let seq = num_ok(bits[0])
+        if seq is .None || (seq ?? 0) == 0 { return .None }
+        if bits[2].len() != 32 { return .None }
+        if record_digest(seq ?? 0, bits[1], fields) != bits[2] { return .None }
+        return .Some(Parsed {
+            fields: fields, version: 2, seq: seq ?? 0,
+            prev: bits[1].clone(), digest: bits[2].clone(),
+        })
+    }
+    let want = num_ok(tag[1..tag.len()])
+    if want is .None { return .None }
+    if checksum(std.text.join(fields, "\t")) != (want ?? 0) { return .None }
+    .Some(Parsed { fields: fields, version: 1, seq: 0, prev: "", digest: "" })
 }
 
-fn num(s: str) -> u64 {
-    std.num.parse_u64(s) ?? 0
+// Strict numeric parse for replay validation: garbage is corruption,
+// not silently 0.
+fn num_ok(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Overflow { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+fn bool_ok(s: str) -> Option<bool> {
+    if s == "0" { return .Some(false) }
+    if s == "1" { return .Some(true) }
+    .None
+}
+
+// Modular hash used for deterministic retry jitter.
+fn hash_mod(s: str, seed: u64, mul: u64, modulus: u64) -> u64 {
+    let h = seed % modulus
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        h = (h * mul + s.byte(i).to_u64() + 1) % modulus
+        i = i + 1
+    }
+    h
+}
+
+fn execution_uid(id: u64, key: str, def: Definition, input: str) -> str {
+    let canon = "${id}\t${escape(key)}\t${escape(def.name)}\t${escape(def.version)}\t${def.deadline_ms}\t${escape(input)}"
+    for s in def.steps {
+        canon.push("\t${kind_code(s.kind)}\t${escape(s.name)}\t${escape(s.compensate)}\t${s.max_attempts}\t${s.comp_max_attempts}\t${s.timer_ms}\t${escape(s.signal)}\t${s.timeout_ms}\t${s.signal_timeout_ms}")
+    }
+    // 128-bit Blake3 of the canonical start identity: distinguishing
+    // executions whose idempotency keys could otherwise collide
+    // (notably an id reused after a torn start record) must not rest
+    // on a ~60-bit modular hash an input-choosing producer could
+    // collide offline. Identical id+key+definition+input intentionally
+    // yields the same uid: that is the same logical workflow.
+    "wf-${hex16(std.hash.blake3(std.bytes.of_str(canon)))}"
 }
 
 fn kind_code(kind: StepKind) -> u64 {
@@ -444,11 +804,29 @@ fn kind_of(code: u64) -> StepKind {
 // Open (or create) the engine stored in the event-log file at `path`,
 // replaying the log to rebuild every execution. An empty path gives a
 // volatile in-memory engine. Default retry backoff: 1s base, capped 60s.
+//
+// Replay runs under the exclusive writer lock. A torn final record is
+// truncated and reported via recovered_torn_bytes(); corruption with
+// records after it fails with std.Malformed and leaves the file
+// untouched. If the log already has a header, its persisted backoff
+// configuration wins over the arguments here.
 pub fn Engine.open(path: str) -> Engine needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     Engine.open_with(path, 1000, 60000)?
 }
 
 pub fn Engine.open_with(path: str, base_backoff_ms: u64, max_backoff_ms: u64) -> Engine needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Engine.open_full(path, base_backoff_ms, max_backoff_ms, false)?
+}
+
+// Like open_with, with deterministic retry jitter: each retry delay
+// grows by a hash of (uid, step, attempt) in [0, delay/4], spreading
+// retries of many executions without a random source. Persisted in the
+// log header on first write.
+pub fn Engine.open_with_jitter(path: str, base_backoff_ms: u64, max_backoff_ms: u64, jitter: bool) -> Engine needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Engine.open_full(path, base_backoff_ms, max_backoff_ms, jitter)?
+}
+
+priv fn Engine.open_full(path: str, base_backoff_ms: u64, max_backoff_ms: u64, jitter: bool) -> Engine needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let e = Engine {
         path: path.clone(),
         log: "",
@@ -457,37 +835,241 @@ pub fn Engine.open_with(path: str, base_backoff_ms: u64, max_backoff_ms: u64) ->
         next_id: 1,
         base_backoff_ms: base_backoff_ms,
         max_backoff_ms: max_backoff_ms,
+        jitter: jitter,
+        seq: 0,
+        head: "",
+        header_written: false,
+        seen_v2: false,
+        last_now_ms: 0,
+        recovered_torn_bytes: 0,
+        poisoned: false,
+        diverged: false,
+        advance_truncated: false,
     }
     if path.is_empty() { return e }
-    if !std.sys.Fs.exists(path)? { return e }
-    let text = std.sys.Fs.read_text(path)?
-    let valid = ""
-    for line in text.lines() {
-        if line.is_empty() { continue }
-        let fields = parse_record(line)
-        if fields is .None { break }
-        if !e.apply(fields ?? Vec.new<str>()) { break }
-        valid.push("${line}\n")
+    let lock_opt = try {
+        std.Option.Some(std.sys.Fs.lock_path(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
     }
-    // The torn/corrupt tail (if any) is truncated from the log so later
-    // appends stay readable.
-    e.log = valid
-    e
+    match lock_opt {
+        .Some(lock) => {
+            let code = e.replay_from_disk()
+            std.sys.Fs.Lock.release(move lock)
+            if code == 1 { fail std.sys.io(.Other { code: 5 }, path) }
+            if code == 2 { fail std.Malformed { at: 0 } }
+            e
+        }
+        .None => {
+            // The lock sentinel could not be created (e.g. the parent
+            // directory does not exist yet). If a log file exists this
+            // is a real failure; otherwise defer creation to the first
+            // append, which will surface the error then.
+            if std.sys.Fs.exists(path)? {
+                fail std.sys.io(.Other { code: 5 }, path)
+            }
+            e
+        }
+    }
 }
 
-priv fn Engine.find(e: Engine, id: u64) -> Option<Execution> {
-    for x in e.execs {
-        if x.id == id { return .Some(x.clone()) }
+// Replay the log file into memory. Caller holds the writer lock.
+// Returns 0 ok, 1 io error, 2 mid-log corruption (file untouched).
+priv fn Engine.replay_from_disk(mut e: Engine) -> u64 needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(e.path)?
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    if !exists { return 0 }
+    // Read raw bytes, not text: a torn append can cut a multi-byte
+    // character in half, and that invalid-UTF-8 tail must truncate
+    // like any other torn record instead of making the acknowledged
+    // prefix unreadable. Each line is decoded separately; a line that
+    // does not decode is an invalid record.
+    let bytes = try {
+        std.sys.Fs.read(e.path)?
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    // Replay the longest valid prefix, tracking its exact byte length so
+    // a torn tail can be truncated from the file itself (not merely
+    // forgotten in memory) before anything is appended after it. An
+    // invalid record with further data after it is mid-log corruption:
+    // fail without touching the file. Trailing blank lines are a torn
+    // tail too: accepting them into the prefix would brick the log on
+    // the next append, whose record would sit after a blank line.
+    let valid_end: u64 = 0
+    let start: u64 = 0
+    let need_newline = false
+    loop {
+        if start >= bytes.len() { break }
+        let nl = start
+        loop {
+            if nl >= bytes.len() || bytes[nl] == 10u8 { break }
+            nl = nl + 1
+        }
+        let has_nl = nl < bytes.len()
+        let rest_has_data = false
+        if has_nl {
+            let r = nl + 1
+            loop {
+                if r >= bytes.len() { break }
+                if bytes[r] != 10u8 { rest_has_data = true; break }
+                r = r + 1
+            }
+        }
+        if nl == start {
+            // Blank line: only ever a torn tail, never a record.
+            if rest_has_data { return 2 }
+            break
+        }
+        let line_bytes = Vec.new<u8>()
+        let b = start
+        loop {
+            if b >= nl { break }
+            line_bytes.push(bytes[b])
+            b = b + 1
+        }
+        let decoded = try {
+            std.Option.Some(std.text.from_utf8(line_bytes)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        let ok = false
+        if decoded is .Some(line) {
+            let parsed = parse_record(line)
+            if parsed is .Some(p) {
+                if p.version == 2 {
+                    if p.seq == e.seq + 1 && p.prev == e.head && e.apply(p.fields) {
+                        e.seq = p.seq
+                        e.head = p.digest.clone()
+                        e.seen_v2 = true
+                        ok = true
+                    }
+                } else if !e.seen_v2 {
+                    // Legacy prefix: assign the next seq and extend the
+                    // chain over the legacy body, so the first v2 append
+                    // chains from exactly this state.
+                    if e.apply(p.fields) {
+                        e.seq = e.seq + 1
+                        e.head = record_digest(e.seq, e.head, p.fields)
+                        ok = true
+                    }
+                }
+            }
+        }
+        if !ok {
+            if rest_has_data { return 2 }
+            break
+        }
+        valid_end = if has_nl { nl + 1 } else { nl }
+        need_newline = !has_nl
+        start = valid_end
+    }
+    let prefix = Vec.new<u8>()
+    let b: u64 = 0
+    loop {
+        if b >= valid_end { break }
+        prefix.push(bytes[b])
+        b = b + 1
+    }
+    e.log = try {
+        std.text.from_utf8(prefix)?
+    } catch {
+        std.Malformed { .. } => return 2
+    }
+    if valid_end < bytes.len() {
+        e.recovered_torn_bytes = bytes.len() - valid_end
+        let cut = try {
+            truncate_log(e.path, valid_end)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !cut { return 1 }
+    }
+    if need_newline {
+        // A complete final record without its newline (foreign writer):
+        // terminate it durably so the next append starts a fresh line.
+        let done = try {
+            append_line(e.path, "\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !done { return 1 }
+        e.log.push("\n")
+    }
+    0
+}
+
+// Append `line` to the log file and flush it to stable storage before
+// returning. The file is created with mode 0600; when this append creates
+// it, the parent directory is flushed too so the name itself survives
+// power loss. Earlier records are never rewritten.
+fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existed = std.sys.Fs.exists(path)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384)?
+    let ok = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+        std.sys.Fs.sync(fd, .Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let closed = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok || !closed { fail std.sys.io(.Other { code: 5 }, path) }
+    if !existed {
+        let parent = std.path.parent(path) ?? ""
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    }
+}
+
+// Cut the log file back to `len` bytes and flush, removing a torn tail
+// (or a partially written record after a failed append).
+fn truncate_log(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let ok = try {
+        std.sys.Fs.truncate(fd, len)?
+        std.sys.Fs.sync(fd, .Stable)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let closed = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok || !closed { fail std.sys.io(.Other { code: 5 }, path) }
+}
+
+priv fn Engine.find_index(e: Engine, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    loop {
+        if i >= e.execs.len() { break }
+        if e.execs[i].id == id { return .Some(i) }
+        i = i + 1
     }
     .None
 }
 
+priv fn Engine.find(e: Engine, id: u64) -> Option<Execution> {
+    let idx = e.find_index(id)
+    if idx is .None { return .None }
+    .Some(e.execs[idx ?? 0].clone())
+}
+
 priv fn Engine.save(mut e: Engine, exec: Execution) {
-    let out = Vec.new<Execution>()
-    for x in e.execs {
-        if x.id == exec.id { out.push(exec.clone()) } else { out.push(x.clone()) }
-    }
-    e.execs = out
+    let idx = e.find_index(exec.id)
+    if idx is .Some(i) { e.execs[i] = exec.clone() }
 }
 
 priv fn Engine.note(mut e: Engine, execution_id: u64, kind: str, detail: str) {
@@ -499,116 +1081,498 @@ priv fn Engine.note(mut e: Engine, execution_id: u64, kind: str, detail: str) {
     })
 }
 
-// Append one event to the log before applying it in memory, so a failed
-// write leaves the engine unchanged. Returns false only if the event does
+// Append one event durably, then acknowledge it. The event is first
+// validated by applying it to in-memory state: an event that does not
+// apply is never written (it would poison replay). The durable append
+// runs under the exclusive writer lock and fences on the on-disk log
+// still ending at this engine's acknowledged prefix; divergence (a
+// second writer appended) poisons this engine instead of overwriting.
+// A failed append rolls the in-memory state back and repairs the file
+// to the last acknowledged prefix. Returns false only if the event does
 // not apply, which live callers never produce.
 priv fn Engine.append(mut e: Engine, fields: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let line = record(fields)
-    if !e.path.is_empty() {
-        std.sys.write_text(e.path, "${e.log}${line}")?
+    if e.poisoned { fail std.sys.io(.Other { code: 5 }, e.path) }
+    if !e.header_written && e.seq == 0 {
+        let jitter_flag = if e.jitter { "1" } else { "0" }
+        if !e.append_inner(["H", "${e.base_backoff_ms}", "${e.max_backoff_ms}", jitter_flag])? {
+            return false
+        }
     }
-    e.log.push(line)
-    e.apply(fields)
+    e.append_inner(fields)?
+}
+
+priv fn Engine.append_inner(mut e: Engine, fields: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if e.poisoned { fail std.sys.io(.Other { code: 5 }, e.path) }
+    let next_seq = e.seq + 1
+    let digest = record_digest(next_seq, e.head, fields)
+    let line = record_v2(next_seq, e.head, fields)
+    let saved_execs = e.execs.clone()
+    let saved_history = e.history.clone()
+    let saved_next_id = e.next_id
+    let saved_header = e.header_written
+    let saved_base = e.base_backoff_ms
+    let saved_max = e.max_backoff_ms
+    let saved_jitter = e.jitter
+    let saved_last_now = e.last_now_ms
+    if !e.apply(fields) {
+        e.execs = saved_execs
+        e.history = saved_history
+        e.next_id = saved_next_id
+        e.header_written = saved_header
+        e.base_backoff_ms = saved_base
+        e.max_backoff_ms = saved_max
+        e.jitter = saved_jitter
+        e.last_now_ms = saved_last_now
+        return false
+    }
+    if e.path.is_empty() {
+        e.log.push(line)
+        e.seq = next_seq
+        e.head = digest
+        e.seen_v2 = true
+        return true
+    }
+    // Durable append under the writer lock, with fencing and repair.
+    // Outcome: 0 persisted, 1 failed+repaired, 2 poison, 3 diverged.
+    let outcome = 1
+    let lock_opt = try {
+        std.Option.Some(std.sys.Fs.lock_path(e.path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match lock_opt {
+        .Some(lock) => {
+            outcome = e.append_locked(line)
+            std.sys.Fs.Lock.release(move lock)
+        }
+        .None => {
+            // No lock sentinel (e.g. missing parent directory): the
+            // append cannot proceed; poison only if a file is there.
+            let file_there = try {
+                std.sys.Fs.exists(e.path)?
+            } catch {
+                std.sys.IoError { .. } => true
+            }
+            outcome = if file_there { 2 } else { 1 }
+        }
+    }
+    if outcome == 0 {
+        e.log.push(line)
+        e.seq = next_seq
+        e.head = digest
+        e.seen_v2 = true
+        return true
+    }
+    e.execs = saved_execs
+    e.history = saved_history
+    e.next_id = saved_next_id
+    e.header_written = saved_header
+    e.base_backoff_ms = saved_base
+    e.max_backoff_ms = saved_max
+    e.jitter = saved_jitter
+    e.last_now_ms = saved_last_now
+    if outcome == 3 { e.diverged = true }
+    if outcome >= 2 { e.poisoned = true }
+    fail std.sys.io(.Other { code: 5 }, e.path)
+}
+
+
+// Fencing check under the writer lock: the on-disk log must still end
+// exactly at this engine's acknowledged prefix. Only the file length
+// and the final record's chain tag are read, so appends stay O(1) in
+// log size. Returns 0 ok, 2 io error, 3 diverged (another writer).
+priv fn Engine.fence_check(e: Engine) -> u64 needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(e.path)?
+    } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    if !exists {
+        return if e.log.len() > 0 { 3 } else { 0 }
+    }
+    let st = try {
+        std.sys.Fs.lstat(e.path)?
+    } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    if st.len != e.log.len() { return 3 }
+    if e.seq == 0 || !e.seen_v2 { return 0 }
+    // Legacy-only logs fence on length alone (no v2 tag on disk yet).
+    let tail_len = if st.len > 256 { 256 } else { st.len }
+    if tail_len == 0 { return 3 }
+    let fd = try {
+        std.sys.Fs.open(e.path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    let tail = try {
+        std.sys.Fs.read_exact_at(fd, st.len - tail_len, tail_len)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<u8>()
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if tail.len() != tail_len { return 2 }
+    let text = try {
+        std.text.from_utf8(tail)?
+    } catch {
+        std.Malformed { .. } => return 3
+    }
+    if text.ends_with(".${e.head}\n") { 0 } else { 3 }
+}
+
+// Fencing check + append + repair; caller holds the writer lock and has
+// already applied the event in memory (e.log is still the acknowledged
+// prefix). Never truncates a diverged (foreign) log.
+priv fn Engine.append_locked(mut e: Engine, line: str) -> u64 needs { std.sys.Fs } {
+    let existed = try {
+        std.sys.Fs.exists(e.path)?
+    } catch {
+        std.sys.IoError { .. } => return 2
+    }
+    let fence = e.fence_check()
+    if fence != 0 { return fence }
+    let persisted = try {
+        append_line(e.path, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if persisted { return 0 }
+    // Repair: a partial record may have landed before the failure and
+    // must not sit in front of the next append. A file this append
+    // created is left empty but the engine is poisoned, because its
+    // directory entry may not be durable; reopening recovers cleanly.
+    let repaired = try {
+        if std.sys.Fs.exists(e.path)? {
+            let current = std.sys.Fs.read(e.path)?
+            if current.len() > e.log.len() {
+                truncate_log(e.path, e.log.len())?
+            } else if current.len() < e.log.len() {
+                fail std.sys.io(.Other { code: 5 }, e.path)
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !repaired { return 2 }
+    if !existed {
+        let file_there = try {
+            std.sys.Fs.exists(e.path)?
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        if file_there { return 2 }
+    }
+    1
+}
+
+// ---------- saga helpers ----------
+
+// Next compensation target: highest step below the cursor that declares
+// a compensation and is neither compensated nor exhausted. The cursor
+// includes the failed/in-flight step when it may hold a partial effect.
+fn next_comp_target(x: Execution) -> Option<u64> {
+    let idx = x.comp_cursor
+    loop {
+        if idx == 0 { break }
+        idx = idx - 1
+        if idx >= x.steps.len() { continue }
+        let s = x.steps[idx]
+        if !x.compensated[idx] && !x.comp_exhausted[idx]
+            && s.kind is .Activity && !s.compensate.is_empty() {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+// Rollback is partial when a compensation exhausted its budget, or a
+// completed activity step declared no compensation to undo it. (The
+// failed step itself, when it declares none, is the definition author's
+// assertion that its failure left no effect.)
+fn comp_is_partial(x: Execution) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= x.steps.len() { break }
+        if x.comp_exhausted[i] { return true }
+        if i < x.current && x.steps[i].kind is .Activity
+            && x.steps[i].compensate.is_empty() && !x.compensated[i] {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn settle_code(x: Execution) -> u64 {
+    if comp_is_partial(x) { return ST_PARTIAL }
+    if x.cancelled { return ST_CANCELLED }
+    if x.comp_order.is_empty() { return ST_FAILED }
+    ST_COMPENSATED
+}
+
+fn blank_execution(id: u64, uid: str, definition: str, version: str, input: str, key: str, created: u64, deadline_at: u64, def_deadline: u64, steps: Vec<StepDef>) -> Execution {
+    let attempts = Vec.new<u64>()
+    let comp_attempts = Vec.new<u64>()
+    let outputs = Vec.new<str>()
+    let comp_outputs = Vec.new<str>()
+    let compensated = Vec.new<bool>()
+    let comp_exhausted = Vec.new<bool>()
+    for s in steps {
+        let _ = s
+        attempts.push(0)
+        comp_attempts.push(0)
+        outputs.push("")
+        comp_outputs.push("")
+        compensated.push(false)
+        comp_exhausted.push(false)
+    }
+    Execution {
+        id: id,
+        uid: uid.clone(),
+        definition: definition.clone(),
+        definition_version: version.clone(),
+        input: input.clone(),
+        output: "",
+        error: "",
+        compensation_error: "",
+        partial_compensation: false,
+        created_at_ms: created,
+        deadline_at_ms: deadline_at,
+        deadline_exceeded: false,
+        key: key.clone(),
+        def_deadline_ms: def_deadline,
+        steps: steps.clone(),
+        current: 0,
+        state: ST_RUNNING,
+        cancelled: false,
+        attempts: attempts,
+        comp_attempts: comp_attempts,
+        outputs: outputs,
+        comp_outputs: comp_outputs,
+        compensated: compensated,
+        comp_exhausted: comp_exhausted,
+        comp_order: Vec.new<str>(),
+        comp_cursor: 0,
+        comp_current: 0,
+        in_flight: false,
+        comp_in_flight: false,
+        retry_scheduled: false,
+        retry_at_ms: 0,
+        timer_scheduled: false,
+        timer_fire_at_ms: 0,
+        signal_wait_scheduled: false,
+        signal_deadline_at_ms: 0,
+        signals: Vec.new<SignalMsg>(),
+    }
+}
+
+// Parse one step from `stride` fields starting at `base` (6 legacy:
+// kind name compensate max timer signal; 9 current: + comp_max timeout
+// signal_timeout). None on any invalid field.
+fn parse_step(f: Vec<str>, base: u64, stride: u64) -> Option<StepDef> {
+    let kind_v = num_ok(f[base])
+    let tries = num_ok(f[base + 3])
+    let timer_v = num_ok(f[base + 4])
+    if kind_v is .None || tries is .None || timer_v is .None { return .None }
+    if (kind_v ?? 0) > 2 { return .None }
+    let step_name = unescape(f[base + 1])
+    let compensate = unescape(f[base + 2])
+    let signal_name = unescape(f[base + 5])
+    if step_name.is_empty() || step_name.len() > MAX_NAME_BYTES { return .None }
+    if compensate.len() > MAX_NAME_BYTES || signal_name.len() > MAX_NAME_BYTES { return .None }
+    let step_kind = kind_of(kind_v ?? 0)
+    if step_kind is .Signal && signal_name.is_empty() { return .None }
+    let max_attempts = if (tries ?? 0) == 0 { 1 } else { tries ?? 0 }
+    let comp_max = max_attempts
+    let timeout = 0
+    let signal_timeout = 0
+    if stride == 9 {
+        let cm = num_ok(f[base + 6])
+        let to = num_ok(f[base + 7])
+        let st = num_ok(f[base + 8])
+        if cm is .None || to is .None || st is .None { return .None }
+        comp_max = if (cm ?? 0) == 0 { 1 } else { cm ?? 0 }
+        timeout = to ?? 0
+        signal_timeout = st ?? 0
+    }
+    .Some(StepDef {
+        name: step_name,
+        kind: step_kind,
+        compensate: compensate,
+        max_attempts: max_attempts,
+        comp_max_attempts: comp_max,
+        timer_ms: timer_v ?? 0,
+        signal: signal_name,
+        timeout_ms: timeout,
+        signal_timeout_ms: signal_timeout,
+    })
+}
+
+fn step_fields(s: StepDef, mut out: Vec<str>) {
+    out.push("${kind_code(s.kind)}")
+    out.push(escape(s.name))
+    out.push(escape(s.compensate))
+    out.push("${s.max_attempts}")
+    out.push("${s.timer_ms}")
+    out.push(escape(s.signal))
+    out.push("${s.comp_max_attempts}")
+    out.push("${s.timeout_ms}")
+    out.push("${s.signal_timeout_ms}")
 }
 
 // ---------- event application (live path and replay share this) ----------
+//
+// apply is strict: every transition the live path cannot produce is
+// rejected, so a forged or corrupted record cannot manufacture state.
+// Numeric fields parse strictly; unknown ops/kinds, out-of-order
+// compensations, premature settles and over-limit payloads all fail.
 
 priv fn Engine.apply(mut e: Engine, f: Vec<str>) -> bool {
-    if f.len() < 2 { return false }
+    if f.len() < 1 { return false }
     let op = f[0]
-    let id = num(f[1])
+    if op == "H" {
+        // H base_backoff max_backoff jitter -- persisted engine config,
+        // valid once, only before any execution exists.
+        if f.len() != 4 || e.header_written || !e.execs.is_empty() { return false }
+        let base = num_ok(f[1])
+        let max = num_ok(f[2])
+        let jit = bool_ok(f[3])
+        if base is .None || max is .None || jit is .None { return false }
+        e.base_backoff_ms = base ?? 0
+        e.max_backoff_ms = max ?? 0
+        e.jitter = jit ?? false
+        e.header_written = true
+        return true
+    }
+    if f.len() < 2 { return false }
+    let id_opt = num_ok(f[1])
+    if id_opt is .None { return false }
+    let id = id_opt ?? 0
     if op == "B" {
-        // B id key definition input now_ms nsteps (kind name compensate
-        // max_attempts timer_ms signal) * nsteps -- the whole plan is one
-        // record, so a crash cannot leave a half-defined execution.
-        if f.len() < 7 { return false }
-        let n = num(f[6])
-        if n == 0 || f.len() != 7 + 6 * n { return false }
+        // B id key definition input now_ms nsteps (step fields)*nsteps
+        // [uid deadline_at version] -- the whole plan is one record, so
+        // a crash cannot leave a half-defined execution. Legacy forms:
+        // 6 fields/step, optional trailing uid. Current: 9 fields/step
+        // plus uid, deadline_at, version.
+        if f.len() < 7 || id == 0 { return false }
+        if num_ok(f[5]) is .None { return false }
+        let n_opt = num_ok(f[6])
+        if n_opt is .None { return false }
+        let n = n_opt ?? 0
+        if n == 0 || n > MAX_STEPS { return false }
+        let stride: u64 = 0
+        let uid = ""
+        let deadline_at = 0
+        let version = ""
+        if f.len() == 7 + 9 * n + 3 {
+            stride = 9
+            if f[7 + 9 * n].is_empty() { return false }
+            uid = unescape(f[7 + 9 * n])
+            let dl = num_ok(f[7 + 9 * n + 1])
+            if dl is .None { return false }
+            deadline_at = dl ?? 0
+            version = unescape(f[7 + 9 * n + 2])
+        } else if f.len() == 7 + 6 * n || f.len() == 7 + 6 * n + 1 {
+            stride = 6
+            if f.len() == 7 + 6 * n + 1 {
+                if f[7 + 6 * n].is_empty() { return false }
+                uid = unescape(f[7 + 6 * n])
+            } else {
+                uid = "legacy-${id}"
+            }
+        } else { return false }
+        let def_name = unescape(f[3])
+        let input = unescape(f[4])
+        let key = unescape(f[2])
+        if def_name.is_empty() || def_name.len() > MAX_NAME_BYTES { return false }
+        if version.len() > MAX_NAME_BYTES || key.len() > MAX_NAME_BYTES { return false }
+        // The uid is the idempotency-key prefix; a colon in it would
+        // make key boundaries ambiguous.
+        if uid.contains(":") { return false }
+        if input.len() > MAX_INPUT_BYTES { return false }
+        let created = num_ok(f[5]) ?? 0
+        if deadline_at > 0 && deadline_at < created { return false }
         if e.find(id) is .Some(_) { return false }
+        for x in e.execs {
+            if x.uid == uid { return false }
+            if !key.is_empty() && x.key == key { return false }
+        }
         let steps = Vec.new<StepDef>()
-        let attempts = Vec.new<u64>()
-        let comp_attempts = Vec.new<u64>()
-        let outputs = Vec.new<str>()
-        let compensated = Vec.new<bool>()
         let i: u64 = 0
         loop {
             if i >= n { break }
-            let base = 7 + 6 * i
-            let tries = num(f[base + 3])
-            steps.push(StepDef {
-                name: unescape(f[base + 1]),
-                kind: kind_of(num(f[base])),
-                compensate: unescape(f[base + 2]),
-                max_attempts: if tries == 0 { 1 } else { tries },
-                timer_ms: num(f[base + 4]),
-                signal: unescape(f[base + 5]),
-            })
-            attempts.push(0)
-            comp_attempts.push(0)
-            outputs.push("")
-            compensated.push(false)
+            let step = parse_step(f, 7 + stride * i, stride)
+            if step is .None { return false }
+            let s = step ?? steps[0].clone()
+            for prev in steps {
+                if prev.name == s.name { return false }
+            }
+            steps.push(s)
             i = i + 1
         }
-        e.execs.push(Execution {
-            id: id,
-            definition: unescape(f[3]),
-            input: unescape(f[4]),
-            output: "",
-            error: "",
-            key: unescape(f[2]),
-            steps: steps,
-            current: 0,
-            state: ST_RUNNING,
-            cancelled: false,
-            attempts: attempts,
-            comp_attempts: comp_attempts,
-            outputs: outputs,
-            compensated: compensated,
-            comp_order: Vec.new<str>(),
-            comp_cursor: 0,
-            in_flight: false,
-            comp_in_flight: false,
-            retry_at_ms: 0,
-            timer_fire_at_ms: 0,
-            signals: Vec.new<SignalMsg>(),
-        })
-        if id >= e.next_id { e.next_id = id + 1 }
-        e.note(id, "started", "started ${unescape(f[3])}")
+        if steps_key_collision(steps) { return false }
+        let def_deadline = if deadline_at > 0 { deadline_at - created } else { 0 }
+        e.execs.push(blank_execution(id, uid, def_name, version, input, key, created, deadline_at, def_deadline, steps))
+        if id >= e.next_id { e.next_id = saturating_add(id, 1) }
+        if created > e.last_now_ms { e.last_now_ms = created }
+        e.note(id, "started", "started ${def_name}")
         return true
+    }
+    if op == "S" {
+        return e.apply_snapshot(f, id)
     }
     let found = e.find(id)
     if found is .None { return false }
     let x = found ?? e.execs[0].clone()
-    if op == "A" && f.len() == 4 {
-        // Activity attempt started. A re-dispatch after a crash repeats the
-        // same attempt number and does not count as a new attempt.
-        let idx = num(f[2])
-        let attempt = num(f[3])
-        if x.state != ST_RUNNING || idx != x.current || idx >= x.steps.len() { return false }
-        if x.steps[idx].kind is .Activity {} else { return false }
-        if x.in_flight && attempt == x.attempts[idx] {
-            e.note(id, "attempt_restarted", "step ${x.steps[idx].name} attempt ${attempt} restarted after crash")
+    if op == "A" && (f.len() == 4 || f.len() == 5) {
+        // Activity attempt started. A re-dispatch after a crash repeats
+        // the same attempt number and does not count as a new attempt.
+        // The optional fifth field is the observed clock at dispatch.
+        let idx = num_ok(f[2])
+        let attempt = num_ok(f[3])
+        let seen_now: Option<u64> = if f.len() == 5 { num_ok(f[4]) } else { .Some(0) }
+        if idx is .None || attempt is .None || seen_now is .None { return false }
+        let i = idx ?? 0
+        let att = attempt ?? 0
+        if x.state != ST_RUNNING || i != x.current || i >= x.steps.len() { return false }
+        if x.steps[i].kind is .Activity {} else { return false }
+        if x.in_flight && att == x.attempts[i] {
+            e.note_now(seen_now ?? 0)
+            e.note(id, "attempt_restarted", "step ${x.steps[i].name} attempt ${att} restarted after crash")
             return true
         }
-        if attempt != x.attempts[idx] + 1 { return false }
-        x.attempts[idx] = attempt
+        if att != x.attempts[i] + 1 || att > x.steps[i].max_attempts { return false }
+        x.attempts[i] = att
         x.in_flight = true
+        x.retry_scheduled = false
         x.retry_at_ms = 0
         e.save(x)
-        e.note(id, "attempt_started", "step ${x.steps[idx].name} attempt ${attempt}")
+        e.note_now(seen_now ?? 0)
+        e.note(id, "attempt_started", "step ${x.steps[i].name} attempt ${att}")
         return true
     }
     if op == "C" && f.len() == 4 {
-        let idx = num(f[2])
-        if x.state != ST_RUNNING || idx != x.current || idx >= x.steps.len() { return false }
-        let step = x.steps[idx]
+        let idx = num_ok(f[2])
+        if idx is .None { return false }
+        let i = idx ?? 0
+        if x.state != ST_RUNNING || i != x.current || i >= x.steps.len() { return false }
+        let output = unescape(f[3])
+        if output.len() > MAX_OUTPUT_BYTES { return false }
+        let step = x.steps[i]
+        if step.kind is .Activity && !x.in_flight { return false }
+        if step.kind is .Timer && !x.timer_scheduled { return false }
         if step.kind is .Signal {
-            // Consume the oldest buffered signal with this name.
+            // Consume the oldest buffered signal with this name. The
+            // recorded output must be that payload; anything else is a
+            // forged/corrupt transition.
             let hit = false
             let kept = Vec.new<SignalMsg>()
             for s in x.signals {
                 let msg = s.clone()
                 if !hit && !msg.consumed && msg.name == step.signal {
+                    if msg.payload != output { return false }
                     msg.consumed = true
                     hit = true
                 }
@@ -617,250 +1581,1107 @@ priv fn Engine.apply(mut e: Engine, f: Vec<str>) -> bool {
             if !hit { return false }
             x.signals = kept
         }
-        x.outputs[idx] = unescape(f[3])
-        x.output = unescape(f[3])
-        x.current = idx + 1
+        x.outputs[i] = output.clone()
+        x.output = output
+        x.current = i + 1
         x.in_flight = false
+        x.retry_scheduled = false
         x.retry_at_ms = 0
+        x.timer_scheduled = false
         x.timer_fire_at_ms = 0
+        x.signal_wait_scheduled = false
+        x.signal_deadline_at_ms = 0
         e.save(x)
         e.note(id, "step_completed", "step ${step.name} completed")
         return true
     }
     if op == "F" && f.len() == 5 {
-        let idx = num(f[2])
-        if x.state != ST_RUNNING || idx != x.current || idx >= x.steps.len() { return false }
+        let idx = num_ok(f[2])
+        let retry_at = num_ok(f[4])
+        if idx is .None || retry_at is .None { return false }
+        let i = idx ?? 0
+        if x.state != ST_RUNNING || i != x.current || i >= x.steps.len() { return false }
+        if !x.in_flight { return false }
+        if x.attempts[i] >= x.steps[i].max_attempts { return false }
+        let err = unescape(f[3])
+        if err.len() > MAX_ERROR_BYTES || is_permanent(err) { return false }
         x.in_flight = false
-        x.retry_at_ms = num(f[4])
+        x.retry_scheduled = true
+        x.retry_at_ms = retry_at ?? 0
         e.save(x)
-        e.note(id, "attempt_failed", "step ${x.steps[idx].name} attempt ${x.attempts[idx]} failed: ${unescape(f[3])}")
+        let delay = e.retry_delay(x.uid, x.steps[i].name, x.attempts[i])
+        if (retry_at ?? 0) >= delay { e.note_now((retry_at ?? 0) - delay) }
+        e.note(id, "attempt_failed", "step ${x.steps[i].name} attempt ${x.attempts[i]} failed: ${err}")
         return true
     }
-    if op == "X" && f.len() == 4 {
-        let idx = num(f[2])
-        if x.state != ST_RUNNING || idx != x.current || idx >= x.steps.len() { return false }
+    if (op == "X" && (f.len() == 4 || f.len() == 5)) {
+        // Step failed permanently; compensation begins. The failed step
+        // itself is in scope for compensation (partial side effect).
+        let idx = num_ok(f[2])
+        if idx is .None { return false }
+        let i = idx ?? 0
+        if x.state != ST_RUNNING || i != x.current || i >= x.steps.len() { return false }
+        let reason = if f.len() == 5 { f[4].clone() } else { "exhausted" }
+        let step = x.steps[i]
+        if step.kind is .Activity {
+            if !x.in_flight { return false }
+            if reason == "exhausted" && x.attempts[i] < step.max_attempts { return false }
+            if reason != "exhausted" && reason != "permanent" { return false }
+        } else if step.kind is .Signal {
+            if reason != "signal_timeout" || !x.signal_wait_scheduled { return false }
+        } else { return false }
+        let err = unescape(f[3])
+        if err.len() > MAX_ERROR_BYTES { return false }
         x.in_flight = false
+        x.retry_scheduled = false
         x.retry_at_ms = 0
+        x.timer_scheduled = false
         x.timer_fire_at_ms = 0
-        x.error = unescape(f[3])
+        x.signal_wait_scheduled = false
+        x.signal_deadline_at_ms = 0
+        x.error = err
         x.state = ST_COMPENSATING
         x.cancelled = false
-        x.comp_cursor = x.current
+        x.comp_cursor = i + 1
         e.save(x)
-        e.note(id, "step_failed", "step ${x.steps[idx].name} failed permanently: ${x.error}")
+        e.note(id, "step_failed", "step ${step.name} failed permanently: ${x.error}")
         return true
     }
     if op == "T" && f.len() == 4 {
-        let idx = num(f[2])
-        if x.state != ST_RUNNING || idx != x.current || idx >= x.steps.len() { return false }
-        if x.steps[idx].kind is .Timer {} else { return false }
-        x.timer_fire_at_ms = num(f[3])
+        let idx = num_ok(f[2])
+        let fire_at = num_ok(f[3])
+        if idx is .None || fire_at is .None { return false }
+        let i = idx ?? 0
+        if x.state != ST_RUNNING || i != x.current || i >= x.steps.len() { return false }
+        if x.steps[i].kind is .Timer {} else { return false }
+        if x.timer_scheduled { return false }
+        x.timer_scheduled = true
+        x.timer_fire_at_ms = fire_at ?? 0
         e.save(x)
-        e.note(id, "timer_scheduled", "step ${x.steps[idx].name} fires at ${num(f[3])}")
+        if (fire_at ?? 0) >= x.steps[i].timer_ms {
+            e.note_now((fire_at ?? 0) - x.steps[i].timer_ms)
+        }
+        e.note(id, "timer_scheduled", "step ${x.steps[i].name} fires at ${fire_at ?? 0}")
         return true
     }
-    if op == "G" && f.len() == 4 {
-        if x.is_terminal() { return false }
+    if op == "W" && f.len() == 4 {
+        // Signal-wait deadline scheduled when the step was first reached.
+        let idx = num_ok(f[2])
+        let deadline = num_ok(f[3])
+        if idx is .None || deadline is .None { return false }
+        let i = idx ?? 0
+        if x.state != ST_RUNNING || i != x.current || i >= x.steps.len() { return false }
+        if x.steps[i].kind is .Signal {} else { return false }
+        if x.steps[i].signal_timeout_ms == 0 || x.signal_wait_scheduled { return false }
+        x.signal_wait_scheduled = true
+        x.signal_deadline_at_ms = deadline ?? 0
+        e.save(x)
+        if (deadline ?? 0) >= x.steps[i].signal_timeout_ms {
+            e.note_now((deadline ?? 0) - x.steps[i].signal_timeout_ms)
+        }
+        e.note(id, "signal_wait_scheduled", "step ${x.steps[i].name} waits until ${deadline ?? 0}")
+        return true
+    }
+    if op == "G" && (f.len() == 4 || f.len() == 6) {
+        // Signal received (buffered). Rejected while compensating or
+        // terminal: it could never be consumed. Delivery ids dedupe.
+        if x.is_terminal() || x.state == ST_COMPENSATING { return false }
+        let name = unescape(f[2])
+        let payload = unescape(f[3])
+        let delivery_id = if f.len() == 6 { unescape(f[4]) } else { "" }
+        let expires: Option<u64> = if f.len() == 6 { num_ok(f[5]) } else { .Some(0) }
+        if expires is .None { return false }
+        if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
+        if payload.len() > MAX_SIGNAL_PAYLOAD_BYTES { return false }
+        if delivery_id.len() > MAX_NAME_BYTES { return false }
+        let pending: u64 = 0
+        for s in x.signals {
+            if !s.consumed { pending = pending + 1 }
+            if !delivery_id.is_empty() && s.delivery_id == delivery_id { return false }
+        }
+        if pending >= MAX_PENDING_SIGNALS { return false }
         x.signals.push(SignalMsg {
-            name: unescape(f[2]),
-            payload: unescape(f[3]),
+            name: name.clone(),
+            payload: payload,
             consumed: false,
+            delivery_id: delivery_id,
+            expires_at_ms: expires ?? 0,
         })
         e.save(x)
-        e.note(id, "signal_received", "signal ${unescape(f[2])} received")
+        e.note(id, "signal_received", "signal ${name} received")
         return true
     }
-    if op == "U" && f.len() == 2 {
-        if x.state != ST_RUNNING { return false }
+    if op == "V" && f.len() == 4 {
+        // Buffered signal expired before consumption; recorded so replay
+        // skips exactly the same message.
+        let name = unescape(f[2])
+        let delivery_id = unescape(f[3])
+        if x.is_terminal() { return false }
+        let hit = false
+        let kept = Vec.new<SignalMsg>()
+        for s in x.signals {
+            let msg = s.clone()
+            if !hit && !msg.consumed && msg.name == name
+                && msg.delivery_id == delivery_id && msg.expires_at_ms > 0 {
+                msg.consumed = true
+                hit = true
+            }
+            kept.push(msg)
+        }
+        if !hit { return false }
+        x.signals = kept
+        e.save(x)
+        e.note(id, "signal_expired", "signal ${name} expired")
+        return true
+    }
+    if op == "U" && (f.len() == 2 || f.len() == 3) {
+        // Cancel requested (or workflow deadline hit). An in-flight or
+        // previously-attempted current activity step is in scope for
+        // compensation; cancelling after the last step completed is
+        // rejected (the execution is done, advance settles it).
+        if x.state != ST_RUNNING || x.current >= x.steps.len() { return false }
+        let reason = if f.len() == 3 { f[2].clone() } else { "cancel" }
+        if reason != "cancel" && reason != "deadline" { return false }
+        let include_current = x.current < x.steps.len()
+            && x.steps[x.current].kind is .Activity
+            && (x.in_flight || x.attempts[x.current] > 0)
         x.state = ST_COMPENSATING
         x.cancelled = true
+        x.deadline_exceeded = reason == "deadline"
         x.in_flight = false
+        x.retry_scheduled = false
         x.retry_at_ms = 0
+        x.timer_scheduled = false
         x.timer_fire_at_ms = 0
-        x.comp_cursor = x.current
+        x.signal_wait_scheduled = false
+        x.signal_deadline_at_ms = 0
+        x.comp_cursor = if include_current { x.current + 1 } else { x.current }
         e.save(x)
-        e.note(id, "cancel_requested", "cancel requested")
+        let kind = if reason == "deadline" { "deadline_exceeded" } else { "cancel_requested" }
+        e.note(id, kind, kind)
         return true
     }
-    if op == "Q" && f.len() == 4 {
-        // Compensation attempt started; same crash re-dispatch rule as "A".
-        let idx = num(f[2])
-        let attempt = num(f[3])
-        if x.state != ST_COMPENSATING || idx >= x.current { return false }
-        if x.comp_in_flight && attempt == x.comp_attempts[idx] {
-            e.note(id, "compensation_restarted", "compensate ${x.steps[idx].name} attempt ${attempt} restarted after crash")
+    if op == "Q" && (f.len() == 4 || f.len() == 5) {
+        // Compensation attempt started; same crash re-dispatch rule as
+        // "A", and the target must be exactly the next one in reverse
+        // order.
+        let idx = num_ok(f[2])
+        let attempt = num_ok(f[3])
+        let seen_now: Option<u64> = if f.len() == 5 { num_ok(f[4]) } else { .Some(0) }
+        if idx is .None || attempt is .None || seen_now is .None { return false }
+        let i = idx ?? 0
+        let att = attempt ?? 0
+        if x.state != ST_COMPENSATING || i >= x.steps.len() { return false }
+        if x.comp_in_flight && x.comp_current == i && att == x.comp_attempts[i] {
+            e.note_now(seen_now ?? 0)
+            e.note(id, "compensation_restarted", "compensate ${x.steps[i].name} attempt ${att} restarted after crash")
             return true
         }
-        if attempt != x.comp_attempts[idx] + 1 { return false }
-        x.comp_attempts[idx] = attempt
+        if x.comp_in_flight { return false }
+        let target = next_comp_target(x)
+        if target is .None || (target ?? 0) != i { return false }
+        if att != x.comp_attempts[i] + 1 || att > x.steps[i].comp_max_attempts { return false }
+        x.comp_attempts[i] = att
+        x.comp_current = i
         x.comp_in_flight = true
+        x.retry_scheduled = false
         x.retry_at_ms = 0
         e.save(x)
-        e.note(id, "compensation_started", "compensate ${x.steps[idx].name} via ${x.steps[idx].compensate} attempt ${attempt}")
+        e.note_now(seen_now ?? 0)
+        e.note(id, "compensation_started", "compensate ${x.steps[i].name} via ${x.steps[i].compensate} attempt ${att}")
         return true
     }
     if op == "K" && f.len() == 4 {
-        let idx = num(f[2])
-        if x.state != ST_COMPENSATING || idx >= x.current { return false }
-        x.compensated[idx] = true
-        x.comp_order.push(x.steps[idx].name.clone())
-        x.comp_cursor = idx
+        let idx = num_ok(f[2])
+        if idx is .None { return false }
+        let i = idx ?? 0
+        if x.state != ST_COMPENSATING || i >= x.steps.len() { return false }
+        if !x.comp_in_flight || x.comp_current != i || x.compensated[i] { return false }
+        let output = unescape(f[3])
+        if output.len() > MAX_OUTPUT_BYTES { return false }
+        x.compensated[i] = true
+        x.comp_outputs[i] = output
+        x.comp_order.push(x.steps[i].name.clone())
+        x.comp_cursor = i
         x.comp_in_flight = false
+        x.retry_scheduled = false
         x.retry_at_ms = 0
         e.save(x)
-        e.note(id, "compensation_completed", "compensated ${x.steps[idx].name}")
+        e.note(id, "compensation_completed", "compensated ${x.steps[i].name}")
         return true
     }
     if op == "Y" && f.len() == 5 {
-        let idx = num(f[2])
-        if x.state != ST_COMPENSATING || idx >= x.current { return false }
+        let idx = num_ok(f[2])
+        let retry_at = num_ok(f[4])
+        if idx is .None || retry_at is .None { return false }
+        let i = idx ?? 0
+        if x.state != ST_COMPENSATING || i >= x.steps.len() { return false }
+        if !x.comp_in_flight || x.comp_current != i { return false }
+        if x.comp_attempts[i] >= x.steps[i].comp_max_attempts { return false }
+        let err = unescape(f[3])
+        if err.len() > MAX_ERROR_BYTES || is_permanent(err) { return false }
         x.comp_in_flight = false
-        x.retry_at_ms = num(f[4])
+        x.retry_scheduled = true
+        x.retry_at_ms = retry_at ?? 0
+        x.compensation_error = err.clone()
         e.save(x)
-        e.note(id, "compensation_failed", "compensate ${x.steps[idx].name} attempt ${x.comp_attempts[idx]} failed: ${unescape(f[3])}")
+        let delay = e.retry_delay(x.uid, x.steps[i].name, x.comp_attempts[i])
+        if (retry_at ?? 0) >= delay { e.note_now((retry_at ?? 0) - delay) }
+        e.note(id, "compensation_failed", "compensate ${x.steps[i].name} attempt ${x.comp_attempts[i]} failed: ${err}")
         return true
     }
-    if op == "Z" && f.len() == 4 {
-        // Compensation exhausted its budget: terminal failure, recorded in
-        // one event so a crash cannot resurrect the compensation.
-        let idx = num(f[2])
-        if x.state != ST_COMPENSATING || idx >= x.current { return false }
+    if op == "Z" && (f.len() == 4 || f.len() == 5) {
+        // Compensation exhausted its budget (or failed permanently).
+        // Rollback continues with the remaining compensations; this one
+        // is parked for resume_compensation. The original error is
+        // preserved; this error goes to compensation_error.
+        let idx = num_ok(f[2])
+        if idx is .None { return false }
+        let i = idx ?? 0
+        if x.state != ST_COMPENSATING || i >= x.steps.len() { return false }
+        if !x.comp_in_flight || x.comp_current != i { return false }
+        let reason = if f.len() == 5 { f[4].clone() } else { "exhausted" }
+        if reason == "exhausted" && x.comp_attempts[i] < x.steps[i].comp_max_attempts { return false }
+        if reason != "exhausted" && reason != "permanent" { return false }
+        let err = unescape(f[3])
+        if err.len() > MAX_ERROR_BYTES { return false }
         x.comp_in_flight = false
+        x.comp_exhausted[i] = true
+        x.comp_cursor = i
+        x.retry_scheduled = false
         x.retry_at_ms = 0
-        x.state = ST_FAILED
-        x.error = unescape(f[3])
+        x.compensation_error = err.clone()
         e.save(x)
-        e.note(id, "compensation_exhausted", "compensate ${x.steps[idx].name} exhausted: ${x.error}")
+        e.note(id, "compensation_exhausted", "compensate ${x.steps[i].name} exhausted: ${err}")
+        return true
+    }
+    if op == "R" && f.len() == 2 {
+        // Resume parked compensations with a fresh budget epoch.
+        let any_exhausted = false
+        let highest = 0
+        let i: u64 = 0
+        loop {
+            if i >= x.steps.len() { break }
+            if x.comp_exhausted[i] { any_exhausted = true; highest = i }
+            i = i + 1
+        }
+        if !any_exhausted { return false }
+        if x.state != ST_PARTIAL && x.state != ST_FAILED { return false }
+        let j: u64 = 0
+        loop {
+            if j >= x.steps.len() { break }
+            if x.comp_exhausted[j] {
+                x.comp_exhausted[j] = false
+                x.comp_attempts[j] = 0
+            }
+            j = j + 1
+        }
+        x.state = ST_COMPENSATING
+        x.partial_compensation = false
+        x.comp_cursor = highest + 1
+        x.retry_scheduled = false
+        x.retry_at_ms = 0
+        e.save(x)
+        e.note(id, "compensation_resumed", "compensation resumed")
         return true
     }
     if op == "E" && f.len() == 3 {
         if x.state != ST_RUNNING || x.current < x.steps.len() { return false }
+        if unescape(f[2]) != x.output { return false }
         x.state = ST_COMPLETED
-        x.output = unescape(f[2])
         e.save(x)
         e.note(id, "completed", "completed")
         return true
     }
     if op == "D" && f.len() == 4 {
-        if x.state != ST_COMPENSATING { return false }
-        let code = num(f[2])
-        if code != ST_FAILED && code != ST_COMPENSATED && code != ST_CANCELLED { return false }
-        x.state = code
-        x.error = unescape(f[3])
+        // Compensation settled. Valid only when no target remains, and
+        // the recorded code/error must match the computed outcome.
+        if x.state != ST_COMPENSATING || x.comp_in_flight || x.in_flight { return false }
+        if next_comp_target(x) is .Some(_) { return false }
+        let code = num_ok(f[2])
+        if code is .None || (code ?? 0) != settle_code(x) { return false }
+        if unescape(f[3]) != x.error { return false }
+        x.state = code ?? 0
+        x.partial_compensation = x.state == ST_PARTIAL
+        x.retry_scheduled = false
         x.retry_at_ms = 0
         e.save(x)
-        let kind = if code == ST_COMPENSATED { "compensated" } else if code == ST_CANCELLED { "cancelled" } else { "failed" }
+        let kind = if x.state == ST_COMPENSATED { "compensated" }
+            else if x.state == ST_CANCELLED { "cancelled" }
+            else if x.state == ST_PARTIAL { "partially_compensated" }
+            else { "failed" }
         e.note(id, kind, kind)
         return true
     }
     false
 }
 
+// ---------- compaction snapshot ----------
+
+fn snap_fields(e: Engine, x: Execution) -> Vec<str> {
+    let f = Vec.new<str>()
+    f.push("S")
+    f.push("${x.id}")
+    f.push(escape(x.key))
+    f.push(escape(x.uid))
+    f.push(escape(x.definition))
+    f.push(escape(x.definition_version))
+    f.push(escape(x.input))
+    f.push(escape(x.output))
+    f.push(escape(x.error))
+    f.push(escape(x.compensation_error))
+    f.push("${x.created_at_ms}")
+    f.push("${x.deadline_at_ms}")
+    f.push("${x.def_deadline_ms}")
+    f.push("${x.current}")
+    f.push("${x.state}")
+    f.push(if x.cancelled { "1" } else { "0" })
+    f.push(if x.deadline_exceeded { "1" } else { "0" })
+    f.push(if x.partial_compensation { "1" } else { "0" })
+    f.push("${x.comp_cursor}")
+    f.push("${x.comp_current}")
+    f.push(if x.in_flight { "1" } else { "0" })
+    f.push(if x.comp_in_flight { "1" } else { "0" })
+    f.push(if x.retry_scheduled { "1" } else { "0" })
+    f.push("${x.retry_at_ms}")
+    f.push(if x.timer_scheduled { "1" } else { "0" })
+    f.push("${x.timer_fire_at_ms}")
+    f.push(if x.signal_wait_scheduled { "1" } else { "0" })
+    f.push("${x.signal_deadline_at_ms}")
+    f.push("${x.steps.len()}")
+    for s in x.steps { step_fields(s, mut f) }
+    for v in x.attempts { f.push("${v}") }
+    for v in x.comp_attempts { f.push("${v}") }
+    for v in x.outputs { f.push(escape(v)) }
+    for v in x.comp_outputs { f.push(escape(v)) }
+    for v in x.compensated { f.push(if v { "1" } else { "0" }) }
+    for v in x.comp_exhausted { f.push(if v { "1" } else { "0" }) }
+    f.push("${x.comp_order.len()}")
+    for name in x.comp_order { f.push(escape(name)) }
+    // Consumed signals without a delivery id carry no future meaning
+    // (consumption order and expiry already happened; dedupe needs
+    // only the id), so compaction prunes them instead of letting an
+    // expire/redeliver cycle grow the snapshot without bound.
+    // Pending signals and consumed ones with a delivery id (dedupe
+    // identity) are retained in arrival order.
+    let kept_signals = Vec.new<SignalMsg>()
+    for s in x.signals {
+        if !s.consumed || !s.delivery_id.is_empty() {
+            kept_signals.push(s.clone())
+        }
+    }
+    f.push("${kept_signals.len()}")
+    for s in kept_signals {
+        f.push(escape(s.name))
+        f.push(escape(s.payload))
+        f.push(if s.consumed { "1" } else { "0" })
+        f.push(escape(s.delivery_id))
+        f.push("${s.expires_at_ms}")
+    }
+    let mine = e.history_of(x.id)
+    f.push("${mine.len()}")
+    for ev in mine {
+        f.push("${ev.seq}")
+        f.push(escape(ev.kind))
+        f.push(escape(ev.detail))
+    }
+    // Trailing engine clock observation, so compaction plus reopen
+    // cannot rewind the clamped clock. Older snapshots omit it.
+    f.push("${e.last_now_ms}")
+    f
+}
+
+priv fn Engine.apply_snapshot(mut e: Engine, f: Vec<str>, id: u64) -> bool {
+    // S records are written only by compact(), as the first record(s)
+    // for an execution; a second snapshot for the same id is corruption.
+    // A snapshot is the one record that asserts whole state at once, so
+    // it is validated against the invariants the live path maintains:
+    // an impossible snapshot (attempts past budget, compensation in
+    // flight for a step that does not exist, pending signals past the
+    // cap, duplicate delivery ids, a settle state the saga state does
+    // not justify) is corruption, never a stuck execution.
+    if id == 0 || f.len() < 29 { return false }
+    if e.find(id) is .Some(_) { return false }
+    let key = unescape(f[2])
+    let uid = unescape(f[3])
+    if uid.is_empty() || uid.contains(":") || key.len() > MAX_NAME_BYTES { return false }
+    for x in e.execs {
+        if x.uid == uid { return false }
+        if !key.is_empty() && x.key == key { return false }
+    }
+    let nums = Vec.new<u64>()
+    let num_idx = [10u64, 11, 12, 13, 14, 18, 19, 23, 25, 27, 28]
+    for at in num_idx {
+        let v = num_ok(f[at])
+        if v is .None { return false }
+        nums.push(v ?? 0)
+    }
+    let bools = Vec.new<bool>()
+    let bool_idx = [15u64, 16, 17, 20, 21, 22, 24, 26]
+    for at in bool_idx {
+        let v = bool_ok(f[at])
+        if v is .None { return false }
+        bools.push(v ?? false)
+    }
+    let created = nums[0]
+    let deadline_at = nums[1]
+    let current = nums[3]
+    let state = nums[4]
+    let n = nums[10]
+    if state > ST_PARTIAL || n == 0 || n > MAX_STEPS { return false }
+    if current > n || nums[5] > n || nums[6] >= n { return false }
+    if deadline_at > 0 && deadline_at < created { return false }
+    let def_name = unescape(f[4])
+    let version = unescape(f[5])
+    let input = unescape(f[6])
+    if def_name.is_empty() || def_name.len() > MAX_NAME_BYTES { return false }
+    if version.len() > MAX_NAME_BYTES || input.len() > MAX_INPUT_BYTES { return false }
+    // Exact length: 29 fixed + 9n steps + 6n per-step arrays + tail.
+    let p = 29 + 15 * n
+    if f.len() < p + 1 { return false }
+    let steps = Vec.new<StepDef>()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let step = parse_step(f, 29 + 9 * i, 9)
+        if step is .None { return false }
+        let s = step ?? steps[0].clone()
+        for prev in steps {
+            if prev.name == s.name { return false }
+        }
+        steps.push(s)
+        i = i + 1
+    }
+    if steps_key_collision(steps) { return false }
+    let x = blank_execution(id, uid, def_name, version, input, key, created, deadline_at, nums[2], steps)
+    x.output = unescape(f[7])
+    x.error = unescape(f[8])
+    x.compensation_error = unescape(f[9])
+    if x.output.len() > MAX_OUTPUT_BYTES || x.error.len() > MAX_ERROR_BYTES { return false }
+    if x.compensation_error.len() > MAX_ERROR_BYTES { return false }
+    x.current = current
+    x.state = state
+    x.cancelled = bools[0]
+    x.deadline_exceeded = bools[1]
+    x.partial_compensation = bools[2]
+    x.comp_cursor = nums[5]
+    x.comp_current = nums[6]
+    x.in_flight = bools[3]
+    x.comp_in_flight = bools[4]
+    x.retry_scheduled = bools[5]
+    x.retry_at_ms = nums[7]
+    x.timer_scheduled = bools[6]
+    x.timer_fire_at_ms = nums[8]
+    x.signal_wait_scheduled = bools[7]
+    x.signal_deadline_at_ms = nums[9]
+    let base = 29 + 9 * n
+    let j: u64 = 0
+    loop {
+        if j >= n { break }
+        let att = num_ok(f[base + j])
+        let catt = num_ok(f[base + n + j])
+        let comp = bool_ok(f[base + 4 * n + j])
+        let exh = bool_ok(f[base + 5 * n + j])
+        if att is .None || catt is .None || comp is .None || exh is .None { return false }
+        x.attempts[j] = att ?? 0
+        x.comp_attempts[j] = catt ?? 0
+        x.outputs[j] = unescape(f[base + 2 * n + j])
+        x.comp_outputs[j] = unescape(f[base + 3 * n + j])
+        if x.outputs[j].len() > MAX_OUTPUT_BYTES { return false }
+        if x.comp_outputs[j].len() > MAX_OUTPUT_BYTES { return false }
+        x.compensated[j] = comp ?? false
+        x.comp_exhausted[j] = exh ?? false
+        j = j + 1
+    }
+    let order_n = num_ok(f[p])
+    if order_n is .None || (order_n ?? 0) > n { return false }
+    p = p + 1
+    if f.len() < p + (order_n ?? 0) + 1 { return false }
+    let k: u64 = 0
+    loop {
+        if k >= (order_n ?? 0) { break }
+        x.comp_order.push(unescape(f[p + k]))
+        k = k + 1
+    }
+    p = p + (order_n ?? 0)
+    // Signal count is bounded by the fields actually present, not an
+    // arbitrary cap: consumed delivery-id signals accumulate past any
+    // fixed cap over expire/redeliver cycles, and compaction must not
+    // produce a snapshot replay then rejects. The field bound also
+    // keeps the length arithmetic below from overflowing.
+    let sig_n = num_ok(f[p])
+    if sig_n is .None { return false }
+    p = p + 1
+    if (sig_n ?? 0) > (f.len() - p) / 5 { return false }
+    if f.len() < p + 5 * (sig_n ?? 0) + 1 { return false }
+    let m: u64 = 0
+    loop {
+        if m >= (sig_n ?? 0) { break }
+        let at = p + 5 * m
+        let consumed = bool_ok(f[at + 2])
+        let expires = num_ok(f[at + 4])
+        if consumed is .None || expires is .None { return false }
+        let name = unescape(f[at])
+        let payload = unescape(f[at + 1])
+        let delivery_id = unescape(f[at + 3])
+        if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
+        if payload.len() > MAX_SIGNAL_PAYLOAD_BYTES { return false }
+        if delivery_id.len() > MAX_NAME_BYTES { return false }
+        x.signals.push(SignalMsg {
+            name: name,
+            payload: payload,
+            consumed: consumed ?? false,
+            delivery_id: delivery_id,
+            expires_at_ms: expires ?? 0,
+        })
+        m = m + 1
+    }
+    p = p + 5 * (sig_n ?? 0)
+    let hist_n = num_ok(f[p])
+    if hist_n is .None { return false }
+    p = p + 1
+    // Bound before multiplying: a crafted hist_n whose triple wraps
+    // u64 must be rejected, not pass the length check and read out
+    // of bounds. One optional trailing field carries last_now_ms.
+    if (hist_n ?? 0) > (f.len() - p) / 3 { return false }
+    let hist_fields = 3 * (hist_n ?? 0)
+    if f.len() != p + hist_fields && f.len() != p + hist_fields + 1 { return false }
+    let snap_now = 0
+    if f.len() == p + hist_fields + 1 {
+        let v = num_ok(f[p + hist_fields])
+        if v is .None { return false }
+        snap_now = v ?? 0
+    }
+    let events = Vec.new<Event>()
+    let prev_seq: u64 = 0
+    let h: u64 = 0
+    loop {
+        if h >= (hist_n ?? 0) { break }
+        let at = p + 3 * h
+        let seq_v = num_ok(f[at])
+        if seq_v is .None || (seq_v ?? 0) <= prev_seq { return false }
+        prev_seq = seq_v ?? 0
+        let kind = unescape(f[at + 1])
+        if kind.is_empty() { return false }
+        events.push(Event {
+            seq: seq_v ?? 0,
+            execution_id: id,
+            kind: kind,
+            detail: unescape(f[at + 2]),
+        })
+        h = h + 1
+    }
+    if !snapshot_state_ok(x) { return false }
+    e.note_now(created)
+    e.note_now(snap_now)
+    // Recover the scheduling clock from durable schedules too (older
+    // snapshots carry no trailing clock field).
+    if x.timer_scheduled && x.current < x.steps.len()
+        && x.timer_fire_at_ms >= x.steps[x.current].timer_ms {
+        e.note_now(x.timer_fire_at_ms - x.steps[x.current].timer_ms)
+    }
+    if x.signal_wait_scheduled && x.current < x.steps.len()
+        && x.signal_deadline_at_ms >= x.steps[x.current].signal_timeout_ms {
+        e.note_now(x.signal_deadline_at_ms - x.steps[x.current].signal_timeout_ms)
+    }
+    e.execs.push(x)
+    for ev in events { e.history.push(ev.clone()) }
+    if id >= e.next_id { e.next_id = saturating_add(id, 1) }
+    true
+}
+
+// Live-path invariants a snapshot must satisfy. See apply_snapshot.
+fn snapshot_state_ok(x: Execution) -> bool {
+    let n = x.steps.len()
+    if x.partial_compensation != (x.state == ST_PARTIAL) { return false }
+    if x.state == ST_COMPLETED && x.current != n { return false }
+    if x.in_flight && x.comp_in_flight { return false }
+    if x.in_flight {
+        if x.state != ST_RUNNING || x.current >= n { return false }
+        if x.steps[x.current].kind is .Activity {} else { return false }
+        if x.attempts[x.current] == 0 { return false }
+    }
+    if x.comp_in_flight {
+        if x.state != ST_COMPENSATING { return false }
+        let t = x.comp_current
+        if x.steps[t].kind is .Activity {} else { return false }
+        if x.steps[t].compensate.is_empty() { return false }
+        if x.comp_attempts[t] == 0 || x.compensated[t] || x.comp_exhausted[t] {
+            return false
+        }
+    }
+    if x.timer_scheduled {
+        if x.state != ST_RUNNING || x.current >= n { return false }
+        if x.steps[x.current].kind is .Timer {} else { return false }
+    }
+    if x.signal_wait_scheduled {
+        if x.state != ST_RUNNING || x.current >= n { return false }
+        if x.steps[x.current].kind is .Signal {} else { return false }
+        if x.steps[x.current].signal_timeout_ms == 0 { return false }
+    }
+    if x.retry_scheduled && x.state != ST_RUNNING && x.state != ST_COMPENSATING {
+        return false
+    }
+    if x.current == 0 {
+        if !x.output.is_empty() { return false }
+    } else if x.output != x.outputs[x.current - 1] {
+        return false
+    }
+    let compensated_count: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= n { break }
+        let step = x.steps[j]
+        if x.attempts[j] > step.max_attempts { return false }
+        if x.comp_attempts[j] > step.comp_max_attempts { return false }
+        if step.kind is .Activity {} else {
+            if x.attempts[j] != 0 || x.comp_attempts[j] != 0 { return false }
+        }
+        if j > x.current {
+            if x.attempts[j] != 0 || x.comp_attempts[j] != 0 { return false }
+            if x.compensated[j] || x.comp_exhausted[j] { return false }
+        }
+        if j < x.current && step.kind is .Activity && x.attempts[j] == 0 {
+            return false
+        }
+        if j >= x.current && !x.outputs[j].is_empty() { return false }
+        if (x.compensated[j] || x.comp_exhausted[j])
+            && (step.compensate.is_empty() || !(step.kind is .Activity)) {
+            return false
+        }
+        if x.compensated[j] && x.comp_exhausted[j] { return false }
+        if !x.compensated[j] && !x.comp_outputs[j].is_empty() { return false }
+        if x.compensated[j] { compensated_count = compensated_count + 1 }
+        j = j + 1
+    }
+    // comp_order names exactly the compensated steps, once each.
+    if x.comp_order.len() != compensated_count { return false }
+    for name in x.comp_order {
+        let hits: u64 = 0
+        let t: u64 = 0
+        loop {
+            if t >= n { break }
+            if x.steps[t].name == name && x.compensated[t] { hits = hits + 1 }
+            t = t + 1
+        }
+        if hits != 1 { return false }
+    }
+    // Pending cap and delivery-id dedupe hold in snapshots too.
+    let pending: u64 = 0
+    let seen_ids = std.Set.new<str>()
+    for s in x.signals {
+        if !s.consumed { pending = pending + 1 }
+        if !s.delivery_id.is_empty() {
+            if seen_ids.contains(s.delivery_id) { return false }
+            let _ = seen_ids.insert(s.delivery_id.clone())
+        }
+    }
+    if pending > MAX_PENDING_SIGNALS { return false }
+    if x.state == ST_RUNNING {
+        if compensated_count > 0 || !x.comp_order.is_empty() { return false }
+        let t: u64 = 0
+        loop {
+            if t >= n { break }
+            if x.comp_exhausted[t] { return false }
+            t = t + 1
+        }
+        return true
+    }
+    if x.state == ST_COMPLETED { return true }
+    // Compensating or settled by compensation: every in-scope step at
+    // or above the cursor must already be compensated, exhausted, or
+    // the in-flight target; nothing below the cursor may be skipped
+    // silently by a forged cursor.
+    let t: u64 = 0
+    loop {
+        if t >= n { break }
+        let step = x.steps[t]
+        let in_scope = step.kind is .Activity && !step.compensate.is_empty()
+            && (t < x.current || (t == x.current && x.attempts[t] > 0))
+        if in_scope && t >= x.comp_cursor && !x.compensated[t]
+            && !x.comp_exhausted[t]
+            && !(x.comp_in_flight && x.comp_current == t) {
+            return false
+        }
+        t = t + 1
+    }
+    if x.state == ST_COMPENSATING { return true }
+    // Settled: no compensation target may remain, and the recorded
+    // state must be the one the saga state justifies.
+    if next_comp_target(x) is .Some(_) { return false }
+    if x.state == ST_COMPENSATED {
+        return !x.cancelled && !x.comp_order.is_empty() && !comp_is_partial(x)
+    }
+    if x.state == ST_CANCELLED {
+        return x.cancelled && !comp_is_partial(x)
+    }
+    if x.state == ST_PARTIAL { return comp_is_partial(x) }
+    if x.state == ST_FAILED { return !x.cancelled }
+    false
+}
+
+// Rewrite the log as a header plus one snapshot record per execution
+// (full state and history), atomically and durably (temp file mode
+// 0600, stable flush, rename, directory flush). State, history, keyed
+// dedupe and the hash chain continue identically; appends after
+// compaction chain from the snapshot head. A crash mid-compaction
+// leaves either the old or the new log, both valid. Runs under the
+// writer lock with the same fencing as appends. Returns false for a
+// volatile engine with nothing written yet is not an error: it still
+// compacts its in-memory log. Terminal executions are retained (keyed
+// dedupe and history depend on them); compaction bounds per-event
+// overhead, not execution count.
+pub fn Engine.compact(mut e: Engine) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if e.poisoned { fail std.sys.io(.Other { code: 5 }, e.path) }
+    let text = ""
+    let seq: u64 = 0
+    let head = ""
+    let jitter_flag = if e.jitter { "1" } else { "0" }
+    let header: Vec<str> = ["H", "${e.base_backoff_ms}", "${e.max_backoff_ms}", jitter_flag]
+    seq = seq + 1
+    text.push(record_v2(seq, head, header))
+    head = record_digest(seq, head, header)
+    for x in e.execs {
+        let fields = snap_fields(e, x)
+        seq = seq + 1
+        text.push(record_v2(seq, head, fields))
+        head = record_digest(seq, head, fields)
+    }
+    if e.path.is_empty() {
+        e.log = text
+        e.seq = seq
+        e.head = head
+        e.header_written = true
+        e.seen_v2 = true
+        return true
+    }
+    let outcome = 1
+    let lock_opt = try {
+        std.Option.Some(std.sys.Fs.lock_path(e.path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match lock_opt {
+        .Some(lock) => {
+            outcome = e.compact_locked(text)
+            std.sys.Fs.Lock.release(move lock)
+        }
+        .None => { outcome = 2 }
+    }
+    if outcome == 0 {
+        e.log = text
+        e.seq = seq
+        e.head = head
+        e.header_written = true
+        e.seen_v2 = true
+        return true
+    }
+    if outcome == 3 { e.diverged = true }
+    if outcome >= 2 { e.poisoned = true }
+    fail std.sys.io(.Other { code: 5 }, e.path)
+}
+
+priv fn Engine.compact_locked(mut e: Engine, text: str) -> u64 needs { std.sys.Fs } {
+    let fence = e.fence_check()
+    if fence != 0 { return fence }
+    let staged = try {
+        std.Option.Some(std.sys.AtomicFile.create(e.path, 384)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match staged {
+        .Some(file) => {
+            let wrote = try {
+                std.sys.AtomicFile.write_all(file, std.bytes.of_str(text))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !wrote {
+                std.sys.AtomicFile.abort(move file)
+                return 1
+            }
+            let committed = try {
+                std.sys.AtomicFile.commit_durable(move file, .Stable)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if committed { 0 } else { 2 }
+        }
+        .None => 1
+    }
+}
+
+// Heuristic for callers scheduling compaction: the log is large
+// relative to the live state it describes.
+pub fn Engine.should_compact(e: Engine) -> bool {
+    e.log.len() > 1048576 && e.history.len() > e.execs.len() * 16
+}
+
 // ---------- starting, signalling, cancelling ----------
 
-// Start an execution of `def` with `input`. Returns its id, or 0 when the
-// definition is invalid. The full step plan is persisted in the start
-// event, so recovery never needs the definition registered again.
+priv fn Engine.clamp_now(mut e: Engine, now_ms: u64) -> u64 {
+    if now_ms > e.last_now_ms { e.last_now_ms = now_ms }
+    e.last_now_ms
+}
+
+// Record a clock observation recovered from a durable record, so a
+// restart plus clock rollback cannot rewind below a schedule the log
+// already promised. Only ever called on a successful apply.
+priv fn Engine.note_now(mut e: Engine, now_ms: u64) {
+    if now_ms > e.last_now_ms { e.last_now_ms = now_ms }
+}
+
+// Start an execution of `def` with `input`. Returns its id, or 0 when
+// the definition is invalid or the input exceeds MAX_INPUT_BYTES. The
+// full step plan is persisted in the start event, so recovery never
+// needs the definition registered again.
 pub fn Engine.start(mut e: Engine, def: Definition, input: str, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     e.start_keyed("", def, input, now_ms)?
 }
 
 // Like `start`, but idempotent on `key`: if an execution with this key
-// already exists (including after a restart), its id is returned and no
-// new execution or event is created. An empty key never deduplicates.
+// already exists (including after a restart or compaction) with the
+// same definition (name, version, deadline and every step field) and
+// input, its id is returned and no new execution or event is created.
+// Reusing the key with a different definition or input is a conflict
+// and returns 0 without writing anything, rather than silently
+// returning the unrelated execution. An empty key never deduplicates.
 pub fn Engine.start_keyed(mut e: Engine, key: str, def: Definition, input: str, now_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     if !def.is_valid() { return 0 }
+    if input.len() > MAX_INPUT_BYTES || key.len() > MAX_NAME_BYTES { return 0 }
+    // Dedupe/conflict resolution observes no clock: a refused or
+    // deduplicated start must not poison the clamped clock forward.
     if !key.is_empty() {
         for x in e.execs {
-            if x.key == key { return x.id }
+            if x.key == key {
+                if x.definition != def.name || x.definition_version != def.version { return 0 }
+                if x.def_deadline_ms != def.deadline_ms || x.input != input { return 0 }
+                if x.steps.len() != def.steps.len() { return 0 }
+                let i: u64 = 0
+                loop {
+                    if i >= def.steps.len() { break }
+                    let a = x.steps[i]
+                    let b = def.steps[i]
+                    if kind_code(a.kind) != kind_code(b.kind)
+                        || a.name != b.name
+                        || a.compensate != b.compensate
+                        || a.max_attempts != b.max_attempts
+                        || a.comp_max_attempts != b.comp_max_attempts
+                        || a.timer_ms != b.timer_ms
+                        || a.signal != b.signal
+                        || a.timeout_ms != b.timeout_ms
+                        || a.signal_timeout_ms != b.signal_timeout_ms { return 0 }
+                    i = i + 1
+                }
+                return x.id
+            }
         }
     }
+    // Observe the clamped clock without mutating it yet: apply of the
+    // start record notes created_at inside the append transaction, so
+    // a failed append rolls the clock back with everything else.
+    let now = if now_ms > e.last_now_ms { now_ms } else { e.last_now_ms }
     let id = e.next_id
+    let deadline_at = if def.deadline_ms > 0 { saturating_add(now, def.deadline_ms) } else { 0 }
     let fields = Vec.new<str>()
     fields.push("B")
     fields.push("${id}")
     fields.push(escape(key))
     fields.push(escape(def.name))
     fields.push(escape(input))
-    fields.push("${now_ms}")
+    fields.push("${now}")
     fields.push("${def.steps.len()}")
-    for s in def.steps {
-        fields.push("${kind_code(s.kind)}")
-        fields.push(escape(s.name))
-        fields.push(escape(s.compensate))
-        fields.push("${s.max_attempts}")
-        fields.push("${s.timer_ms}")
-        fields.push(escape(s.signal))
-    }
-    let _ = e.append(fields)?
+    for s in def.steps { step_fields(s, mut fields) }
+    fields.push(escape(execution_uid(id, key, def, input)))
+    fields.push("${deadline_at}")
+    fields.push(escape(def.version))
+    if !e.append(fields)? { return 0 }
     id
 }
 
-// Deliver a signal. Signals are buffered durably and consumed in arrival
-// order by signal steps, whether they arrive before or after the step is
-// reached. Returns false for an unknown or terminal execution. Delivery
-// does not advance the execution; call `advance`/`tick`.
+// Deliver a signal. Signals are buffered durably and consumed in
+// arrival order by signal steps, whether they arrive before or after
+// the step is reached. Returns false for an unknown, compensating or
+// terminal execution, an empty/oversized name or payload, or a full
+// pending buffer (MAX_PENDING_SIGNALS). Delivery does not advance the
+// execution; call `advance`/`tick`.
 pub fn Engine.signal(mut e: Engine, id: u64, name: str, payload: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let found = e.find(id)
-    if found is .None { return false }
-    if (found ?? e.execs[0].clone()).is_terminal() { return false }
-    e.append(["G", "${id}", escape(name), escape(payload)])?
+    e.signal_full(id, "", name, payload, 0)?
 }
 
-// Request cancellation: completed steps are compensated in reverse order
-// on the next `advance`, ending in Cancelled (or Failed if a compensation
-// exhausts its budget). False for unknown, terminal, or already
-// compensating executions.
+// Like `signal`, with a producer delivery id: redelivering the same id
+// with the same name/payload is a no-op success (no second event, the
+// signal is consumed once, even across restarts); reusing the id with
+// a different name/payload returns false and writes nothing.
+pub fn Engine.signal_with_id(mut e: Engine, id: u64, delivery_id: str, name: str, payload: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    e.signal_full(id, delivery_id, name, payload, 0)?
+}
+
+// Like `signal_with_id`, but the buffered signal expires at
+// `expires_at_ms` (caller's epoch): if it is still unconsumed when an
+// advance reaches a matching signal step at or after that time, it is
+// skipped (recorded as expired) instead of consumed.
+pub fn Engine.signal_expiring(mut e: Engine, id: u64, delivery_id: str, name: str, payload: str, expires_at_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    e.signal_full(id, delivery_id, name, payload, expires_at_ms)?
+}
+
+priv fn Engine.signal_full(mut e: Engine, id: u64, delivery_id: str, name: str, payload: str, expires_at_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = e.find(id)
+    if found is .None { return false }
+    let x = found ?? e.execs[0].clone()
+    if x.is_terminal() || x.state == ST_COMPENSATING { return false }
+    if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
+    if payload.len() > MAX_SIGNAL_PAYLOAD_BYTES { return false }
+    if delivery_id.len() > MAX_NAME_BYTES { return false }
+    if !delivery_id.is_empty() {
+        for s in x.signals {
+            if s.delivery_id == delivery_id {
+                return s.name == name && s.payload == payload
+                    && s.expires_at_ms == expires_at_ms
+            }
+        }
+    }
+    let pending: u64 = 0
+    for s in x.signals {
+        if !s.consumed { pending = pending + 1 }
+    }
+    if pending >= MAX_PENDING_SIGNALS { return false }
+    e.append(["G", "${id}", escape(name), escape(payload), escape(delivery_id), "${expires_at_ms}"])?
+}
+
+// Request cancellation: completed steps (and an in-flight or
+// previously-attempted current activity step) are compensated in
+// reverse order on the next `advance`, ending in Cancelled, or
+// PartiallyCompensated if rollback is incomplete. False for unknown,
+// terminal, already compensating, or fully-completed executions.
 pub fn Engine.cancel(mut e: Engine, id: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let found = e.find(id)
     if found is .None { return false }
-    if (found ?? e.execs[0].clone()).state != ST_RUNNING { return false }
-    e.append(["U", "${id}"])?
+    let x = found ?? e.execs[0].clone()
+    if x.state != ST_RUNNING || x.current >= x.steps.len() { return false }
+    e.append(["U", "${id}", "cancel"])?
+}
+
+// Re-arm compensations that exhausted their budget (execution
+// .PartiallyCompensated, or .Failed from a pre-resume log) with a fresh
+// budget epoch and drive them through `handler`. Returns the resulting
+// status; a no-op returning the current status when nothing is parked.
+pub fn Engine.resume_compensation(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCall) -> Result<str, str>) -> Status needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = e.find(id)
+    if found is .None { return .Unknown }
+    let x = found ?? e.execs[0].clone()
+    let any_exhausted = false
+    for v in x.comp_exhausted {
+        if v { any_exhausted = true }
+    }
+    if !any_exhausted || (x.state != ST_PARTIAL && x.state != ST_FAILED) {
+        return x.status_at(now_ms)
+    }
+    if !e.append(["R", "${id}"])? { return x.status_at(now_ms) }
+    e.advance(id, now_ms, handler)?
 }
 
 // ---------- advancing ----------
 
+priv fn Engine.retry_delay(e: Engine, uid: str, step: str, attempt: u64) -> u64 {
+    let delay = backoff_ms(e.base_backoff_ms, e.max_backoff_ms, attempt)
+    if !e.jitter || delay == 0 { return delay }
+    let spread = delay / 4
+    let extra = hash_mod("${uid}:${step}:${attempt}", 5381, 33, spread + 1)
+    saturating_add(delay, extra)
+}
+
+fn attempt_deadline(now_ms: u64, timeout_ms: u64, workflow_deadline: u64) -> u64 {
+    let deadline = 0
+    if timeout_ms > 0 { deadline = saturating_add(now_ms, timeout_ms) }
+    if workflow_deadline > 0 && (deadline == 0 || workflow_deadline < deadline) {
+        deadline = workflow_deadline
+    }
+    deadline
+}
+
+fn truncate_error(message: str) -> str {
+    if message.len() <= MAX_ERROR_BYTES { return message.clone() }
+    let end = MAX_ERROR_BYTES
+    loop {
+        if end == 0 || message.is_char_boundary(end) { break }
+        end = end - 1
+    }
+    message[0..end].clone()
+}
+
 // Drive one execution until it blocks (timer not due, signal missing,
 // retry not due) or reaches a terminal state, running activity and
-// compensation attempts through `handler`. The handler returns .Ok(output)
-// on success or .Err(message) to fail the attempt. Returns the resulting
-// status (.Unknown for an unknown id).
+// compensation attempts through `handler`. The handler returns
+// .Ok(output) on success or .Err(message) to fail the attempt (see
+// permanent_error/timeout_error). Returns the resulting status
+// (.Unknown for an unknown id).
 pub fn Engine.advance(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCall) -> Result<str, str>) -> Status needs { std.sys.Fs } fails { std.sys.IoError } {
-    let guard: u64 = 0
+    e.advance_budget(id, now_ms, handler, 100000)?
+}
+
+// Like `advance`, but appends at most `max_events` events before
+// returning the current status with advance_truncated() set, so one
+// execution cannot starve others inside a tick. The status returned
+// when truncated is the real intermediate status, never a false
+// terminal/blocked claim.
+pub fn Engine.advance_budget(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCall) -> Result<str, str>, max_events: u64) -> Status needs { std.sys.Fs } fails { std.sys.IoError } {
+    e.advance_truncated = false
+    // Unknown, terminal and zero-budget advances do no work and must
+    // not poison the clamped clock forward with an observed now.
+    let entry = e.find(id)
+    if entry is .None { return .Unknown }
+    let entry_x = entry ?? e.execs[0].clone()
+    if entry_x.is_terminal() { return entry_x.status_at(now_ms) }
+    if max_events == 0 {
+        e.advance_truncated = true
+        return entry_x.status_at(now_ms)
+    }
+    let now = e.clamp_now(now_ms)
+    let spent: u64 = 0
     loop {
-        guard = guard + 1
-        if guard > 100000 { break }
         let found = e.find(id)
         if found is .None { return .Unknown }
         let x = found ?? e.execs[0].clone()
-        if x.is_terminal() { return x.status_at(now_ms) }
-        if x.retry_at_ms > now_ms { return x.status_at(now_ms) }
-        if x.state == ST_COMPENSATING {
-            // Next compensation: highest completed step below the cursor
-            // that declares one and is not yet compensated.
-            let idx = x.comp_cursor
-            let target = 0
-            let has_target = false
-            loop {
-                if idx == 0 { break }
-                idx = idx - 1
-                let s = x.steps[idx]
-                if !x.compensated[idx] && s.kind is .Activity && !s.compensate.is_empty() {
-                    target = idx
-                    has_target = true
-                    break
-                }
+        if x.is_terminal() { return x.status_at(now) }
+        if spent >= max_events {
+            e.advance_truncated = true
+            return x.status_at(now)
+        }
+        if x.state == ST_RUNNING && x.current >= x.steps.len() {
+            if !e.append(["E", "${id}", escape(x.output)])? {
+                return x.status_at(now)
             }
-            if !has_target {
-                let code = if x.cancelled { ST_CANCELLED }
-                    else if x.comp_order.is_empty() { ST_FAILED }
-                    else { ST_COMPENSATED }
-                let _ = e.append(["D", "${id}", "${code}", escape(x.error)])?
+            spent = spent + 1
+            continue
+        }
+        if x.state == ST_RUNNING && x.deadline_at_ms > 0 && now >= x.deadline_at_ms {
+            if !e.append(["U", "${id}", "deadline"])? {
+                return x.status_at(now)
+            }
+            spent = spent + 1
+            continue
+        }
+        if x.retry_scheduled && x.retry_at_ms > now { return x.status_at(now) }
+        if x.state == ST_COMPENSATING {
+            let target_opt = next_comp_target(x)
+            if target_opt is .None {
+                let code = settle_code(x)
+                if !e.append(["D", "${id}", "${code}", escape(x.error)])? {
+                    return x.status_at(now)
+                }
+                spent = spent + 1
                 continue
             }
+            let target = target_opt ?? 0
             let step = x.steps[target]
             let attempt = if x.comp_in_flight { x.comp_attempts[target] } else { x.comp_attempts[target] + 1 }
-            let _ = e.append(["Q", "${id}", "${target}", "${attempt}"])?
+            if !e.append(["Q", "${id}", "${target}", "${attempt}", "${now}"])? {
+                return x.status_at(now)
+            }
+            spent = spent + 1
             let result = handler(ActivityCall {
                 execution_id: id,
                 step: step.compensate.clone(),
@@ -869,40 +2690,82 @@ pub fn Engine.advance(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCal
                 step_output: x.outputs[target].clone(),
                 attempt: attempt,
                 compensating: true,
-                idempotency_key: "${id}:${step.name}:compensate:${attempt}",
+                idempotency_key: "${x.uid}:${step.name}:compensate",
+                deadline_ms: attempt_deadline(now, step.timeout_ms, x.deadline_at_ms),
             })
             match result {
                 .Ok(out) => {
-                    let _ = e.append(["K", "${id}", "${target}", escape(out)])?
+                    if out.len() > MAX_OUTPUT_BYTES {
+                        if !e.append(["Z", "${id}", "${target}", escape("compensation output exceeds limit"), "permanent"])? {
+                            return .Compensating
+                        }
+                    } else if !e.append(["K", "${id}", "${target}", escape(out)])? {
+                        return .Compensating
+                    }
+                    spent = spent + 1
                 }
                 .Err(msg) => {
-                    if attempt >= step.max_attempts {
-                        let _ = e.append(["Z", "${id}", "${target}", escape(msg)])?
+                    if is_permanent(msg) {
+                        if !e.append(["Z", "${id}", "${target}", escape(truncate_error(strip_permanent(msg))), "permanent"])? {
+                            return .Compensating
+                        }
+                    } else if attempt >= step.comp_max_attempts {
+                        if !e.append(["Z", "${id}", "${target}", escape(truncate_error(msg)), "exhausted"])? {
+                            return .Compensating
+                        }
                     } else {
-                        let retry_at = now_ms + backoff_ms(e.base_backoff_ms, e.max_backoff_ms, attempt)
-                        let _ = e.append(["Y", "${id}", "${target}", escape(msg), "${retry_at}"])?
+                        let retry_at = saturating_add(now, e.retry_delay(x.uid, step.name, attempt))
+                        if !e.append(["Y", "${id}", "${target}", escape(truncate_error(msg)), "${retry_at}"])? {
+                            return .Compensating
+                        }
                     }
+                    spent = spent + 1
                 }
             }
             continue
         }
         // Running.
-        if x.current >= x.steps.len() {
-            let _ = e.append(["E", "${id}", escape(x.output)])?
-            continue
-        }
         let idx = x.current
         let step = x.steps[idx]
         if step.kind is .Timer {
-            if x.timer_fire_at_ms == 0 {
-                let _ = e.append(["T", "${id}", "${idx}", "${now_ms + step.timer_ms}"])?
+            if !x.timer_scheduled {
+                let fire_at = saturating_add(now, step.timer_ms)
+                if !e.append(["T", "${id}", "${idx}", "${fire_at}"])? {
+                    return x.status_at(now)
+                }
+                spent = spent + 1
                 continue
             }
-            if x.timer_fire_at_ms > now_ms { return .WaitingTimer }
-            let _ = e.append(["C", "${id}", "${idx}", escape(x.output)])?
+            if x.timer_fire_at_ms > now { return .WaitingTimer }
+            if !e.append(["C", "${id}", "${idx}", escape(x.output)])? {
+                return .WaitingTimer
+            }
+            spent = spent + 1
             continue
         }
         if step.kind is .Signal {
+            // Expire stale buffered signals for this name first, so the
+            // oldest live payload is the one consumed.
+            let expired = Vec.new<SignalMsg>()
+            for s in x.signals {
+                if !s.consumed && s.name == step.signal
+                    && s.expires_at_ms > 0 && s.expires_at_ms <= now {
+                    expired.push(s.clone())
+                }
+            }
+            let budget_hit = false
+            for s in expired {
+                if spent >= max_events { budget_hit = true; break }
+                if !e.append(["V", "${id}", escape(s.name), escape(s.delivery_id)])? {
+                    return .WaitingSignal
+                }
+                spent = spent + 1
+            }
+            if budget_hit {
+                e.advance_truncated = true
+                return .WaitingSignal
+            }
+            if expired.len() > 0 { continue }
             let payload = ""
             let hit = false
             for s in x.signals {
@@ -911,13 +2774,39 @@ pub fn Engine.advance(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCal
                     hit = true
                 }
             }
-            if !hit { return .WaitingSignal }
-            let _ = e.append(["C", "${id}", "${idx}", escape(payload)])?
-            continue
+            if hit {
+                if !e.append(["C", "${id}", "${idx}", escape(payload)])? {
+                    return .WaitingSignal
+                }
+                spent = spent + 1
+                continue
+            }
+            if step.signal_timeout_ms > 0 {
+                if !x.signal_wait_scheduled {
+                    let deadline = saturating_add(now, step.signal_timeout_ms)
+                    if !e.append(["W", "${id}", "${idx}", "${deadline}"])? {
+                        return .WaitingSignal
+                    }
+                    spent = spent + 1
+                    continue
+                }
+                if now >= x.signal_deadline_at_ms {
+                    let err = "signal timeout: ${step.signal}"
+                    if !e.append(["X", "${id}", "${idx}", escape(err), "signal_timeout"])? {
+                        return .WaitingSignal
+                    }
+                    spent = spent + 1
+                    continue
+                }
+            }
+            return .WaitingSignal
         }
         // Activity step.
         let attempt = if x.in_flight { x.attempts[idx] } else { x.attempts[idx] + 1 }
-        let _ = e.append(["A", "${id}", "${idx}", "${attempt}"])?
+        if !e.append(["A", "${id}", "${idx}", "${attempt}", "${now}"])? {
+            return x.status_at(now)
+        }
+        spent = spent + 1
         let call_input = if idx == 0 { x.input.clone() } else { x.output.clone() }
         let result = handler(ActivityCall {
             execution_id: id,
@@ -927,42 +2816,75 @@ pub fn Engine.advance(mut e: Engine, id: u64, now_ms: u64, handler: (ActivityCal
             step_output: "",
             attempt: attempt,
             compensating: false,
-            idempotency_key: "${id}:${step.name}:${attempt}",
+            idempotency_key: "${x.uid}:${step.name}",
+            deadline_ms: attempt_deadline(now, step.timeout_ms, x.deadline_at_ms),
         })
         match result {
             .Ok(out) => {
-                let _ = e.append(["C", "${id}", "${idx}", escape(out)])?
+                if out.len() > MAX_OUTPUT_BYTES {
+                    if !e.append(["X", "${id}", "${idx}", escape("step output exceeds limit"), "permanent"])? {
+                        return .Running
+                    }
+                } else if !e.append(["C", "${id}", "${idx}", escape(out)])? {
+                    return .Running
+                }
+                spent = spent + 1
             }
             .Err(msg) => {
-                if attempt >= step.max_attempts {
-                    let _ = e.append(["X", "${id}", "${idx}", escape(msg)])?
+                if is_permanent(msg) {
+                    if !e.append(["X", "${id}", "${idx}", escape(truncate_error(strip_permanent(msg))), "permanent"])? {
+                        return .Running
+                    }
+                } else if attempt >= step.max_attempts {
+                    if !e.append(["X", "${id}", "${idx}", escape(truncate_error(msg)), "exhausted"])? {
+                        return .Running
+                    }
                 } else {
-                    let retry_at = now_ms + backoff_ms(e.base_backoff_ms, e.max_backoff_ms, attempt)
-                    let _ = e.append(["F", "${id}", "${idx}", escape(msg), "${retry_at}"])?
+                    let retry_at = saturating_add(now, e.retry_delay(x.uid, step.name, attempt))
+                    if !e.append(["F", "${id}", "${idx}", escape(truncate_error(msg)), "${retry_at}"])? {
+                        return .Running
+                    }
                 }
+                spent = spent + 1
             }
         }
     }
-    let found = e.find(id)
-    if found is .None { return .Unknown }
-    (found ?? e.execs[0].clone()).status_at(now_ms)
 }
 
 // Advance every non-terminal execution once (each until it blocks or
 // terminates) and summarize the outcomes.
 pub fn Engine.tick(mut e: Engine, now_ms: u64, handler: (ActivityCall) -> Result<str, str>) -> TickStats needs { std.sys.Fs } fails { std.sys.IoError } {
-    let stats = TickStats { advanced: 0, completed: 0, failed: 0, compensated: 0, cancelled: 0, blocked: 0 }
+    e.tick_budget(now_ms, handler, U64_MAX)?
+}
+
+// Like `tick`, with a total event budget shared across executions:
+// executions past the budget are counted deferred, not starved
+// silently, and each execution also gets at most the remaining budget.
+pub fn Engine.tick_budget(mut e: Engine, now_ms: u64, handler: (ActivityCall) -> Result<str, str>, max_events: u64) -> TickStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stats = TickStats {
+        advanced: 0, completed: 0, failed: 0, compensated: 0,
+        cancelled: 0, partially_compensated: 0, blocked: 0, deferred: 0,
+    }
     let ids = Vec.new<u64>()
     for x in e.execs {
         if !x.is_terminal() { ids.push(x.id) }
     }
+    let remaining = max_events
     for id in ids {
-        let status = e.advance(id, now_ms, handler)?
+        if remaining == 0 {
+            stats.deferred = stats.deferred + 1
+            continue
+        }
+        let before = e.history.len()
+        let status = e.advance_budget(id, now_ms, handler, remaining)?
+        let spent = e.history.len() - before
+        remaining = if spent >= remaining { 0 } else { remaining - spent }
         stats.advanced = stats.advanced + 1
         if status is .Completed { stats.completed = stats.completed + 1 }
         else if status is .Failed { stats.failed = stats.failed + 1 }
         else if status is .Compensated { stats.compensated = stats.compensated + 1 }
         else if status is .Cancelled { stats.cancelled = stats.cancelled + 1 }
+        else if status is .PartiallyCompensated { stats.partially_compensated = stats.partially_compensated + 1 }
         else { stats.blocked = stats.blocked + 1 }
     }
     stats
@@ -999,4 +2921,47 @@ pub fn Engine.history_of(e: Engine, id: u64) -> Vec<Event> {
 
 pub fn Engine.event_count(e: Engine) -> u64 {
     e.history.len()
+}
+
+// Last acknowledged log sequence number (0 before the first record;
+// the header is seq 1 on a fresh log).
+pub fn Engine.log_seq(e: Engine) -> u64 { e.seq }
+
+// Hash-chain head of the last acknowledged record ("" before the first).
+pub fn Engine.log_head(e: Engine) -> str { e.head.clone() }
+
+pub fn Engine.log_bytes(e: Engine) -> u64 { e.log.len() }
+
+// Bytes truncated as a torn tail during open (0 on a clean log).
+pub fn Engine.recovered_torn_bytes(e: Engine) -> u64 { e.recovered_torn_bytes }
+
+// True after an unrepairable append failure or writer divergence:
+// appends fail until the engine is reopened.
+pub fn Engine.is_poisoned(e: Engine) -> bool { e.poisoned }
+
+// True when this engine lost the single-writer fence to another engine
+// appending to the same file.
+pub fn Engine.is_diverged(e: Engine) -> bool { e.diverged }
+
+// True when the last advance_budget/tick_budget stopped on its event
+// budget instead of blocking or terminating.
+pub fn Engine.advance_truncated(e: Engine) -> bool { e.advance_truncated }
+
+pub fn Engine.last_now_ms(e: Engine) -> u64 { e.last_now_ms }
+
+pub fn Engine.stats(e: Engine) -> EngineStats {
+    let active = e.active_count()
+    EngineStats {
+        executions: e.execs.len(),
+        active: active,
+        terminal: e.execs.len() - active,
+        events: e.history.len(),
+        log_bytes: e.log.len(),
+        log_seq: e.seq,
+        log_head: e.head.clone(),
+        recovered_torn_bytes: e.recovered_torn_bytes,
+        poisoned: e.poisoned,
+        diverged: e.diverged,
+        last_now_ms: e.last_now_ms,
+    }
 }
