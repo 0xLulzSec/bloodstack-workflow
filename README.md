@@ -42,7 +42,7 @@ former.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.1.2), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_workflow", source: .Path { path: "../bloodstack-workflow" }, caps: [] }
@@ -56,7 +56,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-workflow"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -118,7 +118,9 @@ background — the caller drives progress with `advance`/`tick`, which
 makes timers, retry timing and tests fully deterministic. Use
 `next_wake()` (`Option<u64>`, so `.Some(0)` is distinct from no
 time-based wake-up; it covers retries, timers, signal deadlines and the
-workflow deadline) to schedule the next wake-up; fire and retry times
+workflow deadline) to schedule the next wake-up (a signal step with a matching signal already buffered
+reports no wait-deadline wake — advance can consume it now; the
+workflow deadline still wakes); fire and retry times
 saturate at `u64` max instead of wrapping.
 
 The handler receives an `ActivityCall` (`execution_id`, `step`,
@@ -157,7 +159,7 @@ step passes the previous output through unchanged.
 | `definition_versioned(name, version, steps)` / `workflow_deadline(def, ms)` | Definition with a persisted version / whole-workflow deadline (passing it starts compensation). |
 | `compensation_budget(step, n)` / `step_timeout(step, ms)` / `signal_step_timeout(name, signal, ms)` | Independent compensation budget, cooperative activity timeout, signal-wait timeout. |
 | `e.signal_with_id(id, delivery_id, name, payload)` / `e.signal_expiring(id, delivery_id, name, payload, expires_at)` | Idempotent signal delivery (dedupe by delivery id across restarts); expiring buffered signals are skipped, not consumed. |
-| `e.resume_compensation(id, now, handler)` | Re-arm exhausted compensations with a fresh budget and drive them. |
+| `e.resume_compensation(id, now, handler)` | Re-arm exhausted compensations with a fresh budget and drive them; retrying after a crash between the resume record and driving drives them (no second resume record). |
 | `e.advance_budget(id, now, handler, max_events)` / `e.tick_budget(now, handler, max_events)` | Bounded progress; truncation/deferral is reported, never silent. |
 | `e.compact()` / `e.should_compact()` | Atomically rewrite the log as header + per-execution snapshots (state and history preserved). |
 | `e.stats()` / `e.log_seq()` / `e.log_head()` / `e.log_bytes()` / `e.recovered_torn_bytes()` / `e.is_poisoned()` / `e.is_diverged()` / `e.advance_truncated()` / `e.last_now_ms()` | Observability: counts, chain position, torn-tail recovery, writer-fence state. |
@@ -195,7 +197,10 @@ compensations ran), `pending_signals(name)`, `next_wake()` /
   compensations with a fresh budget (attempt numbering restarts, the
   idempotency key does not: dedupe compensations on the key, never on
   the attempt, so an ambiguous failure, a crash re-dispatch and a
-  resume all apply the side effect once). Otherwise the execution ends
+  resume all apply the side effect once; retrying
+  `resume_compensation` after a crash between its record and
+  driving drives the re-armed compensations rather than reporting
+  `.Compensating` without calling the handler). Otherwise the execution ends
   `.Compensated` (or `.Cancelled`; `.Failed` when there was nothing to
   compensate). Cancelling after the last step completed is refused.
   The handler sees compensations with `compensating=true`, `step` set to
@@ -216,8 +221,15 @@ compensations ran), `pending_signals(name)`, `next_wake()` /
   millisecond before, they are still consumable; an explicit expiry
   of 0 is refused rather than silently meaning never-expires, and
   expiry identifies the exact buffered signal, anonymous ones
-  included), and signals are refused while
-  compensating or terminal. Hard limits (`MAX_STEPS`, `MAX_NAME_BYTES`,
+  included), and new signals are refused while
+  compensating or terminal — but an exact redelivery of an
+  already-landed delivery id is still a no-op success then, so a
+  producer retrying an ambiguous delivery is not told it failed. Consumed signals with a delivery id
+  are retained as dedupe tombstones; consumed anonymous signals
+  carry no dedupe identity and are pruned from memory amortized
+  (and at compaction/replay), so an anonymous expire/consume
+  cycle does not retain every payload for the life of the engine.
+  Hard limits (`MAX_STEPS`, `MAX_NAME_BYTES`,
   `MAX_INPUT_BYTES`, `MAX_OUTPUT_BYTES`, `MAX_ERROR_BYTES`,
   `MAX_SIGNAL_PAYLOAD_BYTES`, `MAX_PENDING_SIGNALS`,
   `MAX_HISTORY_PER_EXECUTION`, `MAX_TERMINAL_RETAINED`,
@@ -322,7 +334,8 @@ snapshots are validated against the live-path invariants (attempt
 budgets, in-flight targets, pending-signal cap, delivery-id dedupe,
 settle-state consistency, count fields bounded by the record itself),
 so an impossible snapshot is corruption, not a stuck execution;
-consumed signals without a delivery id are pruned by compaction,
+consumed signals without a delivery id are pruned by compaction
+(in the snapshot and in the live engine alike),
 while pending signals and dedupe identities are retained.
 Corruption with further records after it is mid-log corruption: `open`
 fails with `std.Malformed` and leaves the file untouched for quarantine
@@ -337,7 +350,11 @@ or input differs. Durability of an acknowledged event rests on the
 `std.sys.Fs` layer honouring its sync contract — the host filesystem
 does; a volatile layer such as `MemFs` cannot survive power loss.
 
-**Single writer.** `open`, every append and `compact` run under an
+**Single writer.** The log path must be a regular file: a symlink,
+directory, FIFO or device there is refused at `open` (point the
+engine at the real file, not a link to it), and a non-regular file
+swapped in after open is fenced as divergence on append/`compact`
+rather than written through. `open`, every append and `compact` run under an
 exclusive advisory lock (sentinel `.<leaf>.lock` beside the log), and
 every append fences on the on-disk log being byte-for-byte this
 engine's acknowledged prefix. A length + tail-head check would miss a
@@ -347,10 +364,17 @@ log that only fails at the next reopen; the fence therefore compares
 the whole file, so a durable append costs O(log size) and compaction
 is what bounds that cost. Everything else on the append path is
 indexed in memory (execution id/key/uid maps, per-execution history
-buckets, an undo journal instead of a full-state clone, and a
-settle-order heap for terminal-retention pruning), so find, note,
-start dedupe and rollback are O(1) amortized in the number of
-executions and retained events; the indexes are rebuilt by replay
+buckets, an undo journal instead of a full-state clone, a
+settle-order heap for terminal-retention pruning, and per-execution
+signal indexes — delivery-id map, pending counter and per-name FIFO
+queues holding exactly the names with pending signals — so retained
+consumed-signal dedupe tombstones are never
+rescanned or recloned per delivery, consumption, expiry or status
+check, and the fence compares the on-disk bytes against the
+acknowledged log without copying it), so find, note, start dedupe,
+signal delivery and rollback
+are O(1) amortized in the number of executions, retained events and
+retained signal tombstones; the indexes are rebuilt by replay
 and never persisted, so the WAL format is unchanged. A
 second engine on the same file is a snapshot whose writes fail
 explicitly once the first writer has appended (`is_diverged()` /
@@ -362,7 +386,11 @@ the header plus one snapshot record per execution carrying full state
 and retained history (at most `MAX_HISTORY_PER_EXECUTION` events per
 execution; temp file mode `0600`, stable flush, rename, directory
 flush); a crash mid-compaction leaves either the old or the new log,
-both valid, and appends chain from the snapshot head. Only retained
+both valid, and appends chain from the snapshot head. Repeating
+`compact()` is byte-identical; a `compact` that cannot take the
+writer lock with no log file on disk (e.g. a missing parent
+directory) fails retryably without poisoning the engine, exactly
+like a failed append. Only retained
 executions are snapshotted (active and resumable always, plus the
 most recently settled `MAX_TERMINAL_RETAINED` others), so compaction
 bounds execution count as well as per-event overhead. Payloads are
@@ -397,7 +425,7 @@ failing order compensated=true undone=charge,reserve error=card declined
 blood test
 ```
 
-106 tests cover the happy path with output chaining, invalid definitions,
+126 tests cover the happy path with output chaining, invalid definitions,
 retry backoff timing, reverse-order saga compensation (including the
 failed/in-flight step itself), compensation retries, exhaustion,
 partial settlement and resume, independent compensation budgets,
@@ -439,8 +467,83 @@ executions rejected, identical retained set across compaction and
 replay), budget-of-1 never overshooting an attempt+outcome pair
 (activity or compensation, handler not called) while a later
 single-event timer execution still progresses in the same tick, and
-stale-engine compaction fencing.
-Tested with Blood toolchain 0.0.28.
+stale-engine compaction fencing. The r8 differential wave
+(fsync/atomicity/idempotency/timer residual) adds: exact signal
+redelivery as a no-op after terminal/compensating, resume-retry
+driving after a crash between the resume record and advance,
+symlink log paths refused at open and crafted symlink swaps fenced
+on append and compaction, missing-parent compaction as a retryable
+failure, `next_wake` with a buffered matching signal, and
+byte-identical repeated compaction with header-only log recovery.
+Tested with Blood toolchain 0.0.29. The audit-hardening wave adds: capped no-follow log reads and appends (symlink/FIFO/device swap refused, group/other-accessible logs refused for append), active/attempt/retained-signal caps, forged-uid recomputation, the crafted-percent unescape trap, header-only-first and canonical-number replay, viral sequence numbers, u64-max execution ids, signal-expiry records while compensating, snapshot history-seq saturation, and clock saturation near u64 max.
+
+## Limits
+
+What this engine does not do, stated plainly:
+
+- **One writer, one file, one filesystem.** There is no replication,
+  failover or multi-process coordination beyond the advisory lock and
+  the byte-for-byte append fence: a second engine on the same log is a
+  snapshot whose writes fail as diverged once the first writer appends.
+  The parent directory is trusted — only the final path component is
+  opened no-follow, so the log directory (which also holds the lock
+  sentinel and the compaction temp file) must be writable only by the
+  owner. Permission/link-count checks apply where the filesystem
+  reports them; a volatile layer such as `MemFs` reports mode 0 and
+  cannot survive power loss. Durability of an acknowledged event rests
+  on the `std.sys.Fs` sync contract being honoured by the host
+  filesystem; a torn final record is truncated on open, and mid-log
+  corruption fails `open` with the file left untouched.
+- **The hash chain is tamper-evidence, not authentication.** The
+  128-bit truncated Blake3 chain (and uid recomputation) detects
+  deletion, duplication, reordering, editing and identity grafting,
+  but it is unkeyed: anyone who can write the log file can forge
+  records the live path could have produced, including far-future
+  clock/schedule records that pin the clamped clock forward. Protect
+  the file (mode `0600`, owner-only directory) or add external
+  signing/MAC if the writer is not trusted. Pre-v2 legacy records use
+  a djb2 checksum and replay only as a prefix before the first v2
+  record; they are weaker still. Payloads are plaintext in the log —
+  encrypt at rest outside the engine if inputs/outputs are sensitive.
+  There is no built-in authorization: any caller with the engine can
+  start, signal, cancel or compact.
+- **At-least-once, sequential, caller-driven.** Steps run one at a
+  time (no parallel branches), handlers run synchronously on the
+  caller's thread and cannot be preempted (timeouts are cooperative),
+  and nothing runs in the background: timers, retries and signal
+  expiry are only evaluated when the caller drives `advance`/`tick`
+  with a `now_ms`. A crash inside a handler re-dispatches the same
+  attempt, so handlers must dedupe on `idempotency_key`. Time is the
+  caller's epoch, clamped monotone; fire/retry/deadline times saturate
+  at `u64` max rather than wrapping, so a clock at `u64` max makes
+  saturated timers and deadlines due.
+- **Hard caps, enforced live and on replay.** At most 4096 active
+  executions (`MAX_ACTIVE_EXECUTIONS`; keyed dedupe still answers at
+  the cap), 1024 steps, 256-byte names/keys/delivery ids, 1 MiB
+  input/output, 64 KiB errors and signal payloads, 100000 attempts per
+  step/compensation budget, 1024 pending signals and 16384 retained
+  signal messages per execution (`MAX_RETAINED_SIGNALS`, consumed
+  delivery-id tombstones included — compaction prunes consumed
+  anonymous signals only, so an execution that has retained 16384
+  identified deliveries refuses new signals rather than dropping
+  dedupe identity), 4096 retained history events per execution, 1024
+  retained settled executions (older ones are pruned: `execution(id)`
+  is `.None`, history is gone, and reusing a pruned key starts fresh),
+  and a 256 MiB log (`MAX_LOG_BYTES`; appends past it fail until
+  `compact()` shrinks the log). A log written before these caps — or
+  with a header that is not the first record, non-canonical numbers,
+  or an execution id of `u64` max — is rejected/truncated as corrupt
+  on replay rather than silently accepted; mid-log, the file is left
+  untouched for operator repair.
+- **Cost shape.** Replay is O(log size) and every durable append
+  fences by comparing the whole acknowledged log, so an append costs
+  O(log size); compaction is what bounds both. `log_seq()` restarts
+  from the snapshot after compaction (it is a chain position, not a
+  globally monotone counter), while history/event counts keep
+  counting across compaction. Handler outputs over the limit fail the
+  step permanently and handler errors are truncated to 64 KiB;
+  anonymous signals carry no dedupe identity, and delivery-id dedupe
+  lasts only while the execution (and its tombstones) is retained.
 
 ## License
 
