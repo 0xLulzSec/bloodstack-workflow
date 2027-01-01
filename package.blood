@@ -1,7 +1,7 @@
 /// Durable workflow engine in pure Blood: steps, event-log replay, retries, saga compensation, timers, and signals.
 Package {
     name: "bloodstack_workflow"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: []
     deps: []
 }
